@@ -1,0 +1,20 @@
+# フェーズ0の技術判断
+
+- 2D標準Viewと InputMethodService を使用。XR SDKへの依存は追加せず、AURAがピンチ操作をクリックとして渡すかを実機で確認します。
+- compile/target SDKは35。minSdk 28は通常Androidでの予備検証を含む仮値で、AURAの実機APIレベルではありません。
+- 録音はローカルの AudioRecord を明示操作で最大3秒だけ使用。パスワード系・数値・入力種別なし・IME_FLAG_NO_PERSONALIZED_LEARNINGを除外。入力セッション終了または非表示で録音を破棄します。
+- 文字入力は固定文字列と commitText のみ。選択中の文章を置き換えず、送信は実行しません。入力接続がカーソル位置を報告しないアプリでは安全側に倒してテスト入力しません。
+- 音声認識・クラウド連携・課金・デプロイは追加していません。
+
+一次資料: [IME開発](https://developer.android.com/develop/ui/views/touch-and-input/creating-input-method)、[InputMethodService](https://developer.android.com/reference/android/inputmethodservice/InputMethodService)、[InputConnection](https://developer.android.com/reference/android/view/inputmethod/InputConnection)、[EditorInfo](https://developer.android.com/reference/android/view/inputmethod/EditorInfo)、[AudioRecord](https://developer.android.com/reference/android/media/AudioRecord)、[SpeechRecognizer](https://developer.android.com/reference/android/speech/SpeechRecognizer)、[Android XR](https://developer.android.com/develop/xr)、[AGP 8.9](https://developer.android.com/build/releases/past-releases/agp-8-9-0-release-notes)。
+
+## フェーズ1の判断
+
+- 音声は [Android SpeechRecognizer](https://developer.android.com/reference/android/speech/SpeechRecognizer) の端末内API（API 31以上）のみ。非対応時はデモで入力フローを確認できます。一般の認識APIは音声をネットワーク送信し得るため、フォールバックしません。
+- 認識は発話ごとに開始、途中候補は表示専用、確定候補は下書きのみ。明示確定まで既存アプリへ書き込みません。音声認識は最長15秒、IMEを非表示または入力欄切替で破棄します。
+- 一般の認識APIやクラウド実装、音声コマンド、文字単位の下書き編集は次段階の対象です。
+- 音声や下書きを保存・ログ出力せず、アプリのインターネット権限も持たせません。
+
+## フェーズ1: Geminiへの切替
+AURAの短い録音に対し、Gemini 3.5 TranscribeのInteractions APIを採用。WAVをインラインで送り、ファイルアップロード、状態保存、自動再試行を使わない。日本語（ja-JP）の逐語モードとし、出力は下書きのみ。USBには専用の `gemini` モードを追加し、旧OpenAI版やモック表示でGeminiの実呼び出しが発生しないようにした。
+根拠: [公式文字起こしガイド](https://aistudio.google.com/docs/transcribe)、[Interactionsの保存と保持](https://aistudio.google.com/docs/interactions-overview#data-storage-retention)。
