@@ -9,8 +9,8 @@ android {
         applicationId = "dev.jarvis.ime"
         minSdk = 28
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.2.4-gemini"
+        versionCode = 7
+        versionName = "0.3.0-voice-commands"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

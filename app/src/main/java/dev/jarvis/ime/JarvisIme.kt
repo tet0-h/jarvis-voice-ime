@@ -56,6 +56,14 @@ class JarvisIme : InputMethodService() {
     private var visible = false
     private var selStart = -1
     private var selEnd = -1
+    private var cursorRevision = 0L
+    private var cursorAtRecording: VoiceCursor? = null
+    private fun cursor() = VoiceCursor(selStart, selEnd, cursorRevision)
+    private val commandWaitTimeout = Runnable {
+        if (draft.expireCommandWait(SystemClock.elapsedRealtime()) && draft.activeToken == null && canUse) {
+            render("コマンドの待ち時間が切れました。通常入力に戻ります")
+        }
+    }
     private var fakeIndex = 0
     private var message = "マイク OFF"
     private var stateText: TextView? = null
@@ -109,7 +117,7 @@ class JarvisIme : InputMethodService() {
         val demo = btn("デモ入力") { addDemo() }
         val pause = btn("録音を終了") { pauseVoice() }
         val send = btn("USB中継へ送信") { sendWav() }
-        val undo = btn("ひとつ戻す") { confirmDrop = false; if (canUse && draft.undoLast()) render("直前の追加を取り消しました") }
+        val undo = btn("ひとつ戻す") { clearCommandWait(); confirmDrop = false; if (canUse && draft.undoLast()) render("直前の変更を取り消しました") }
         val discard = btn("下書きを破棄") { discardDraft() }
         val commit = btn("入力欄に確定") { commitDraft() }
         row(voice, demo, pause)
@@ -148,7 +156,10 @@ class JarvisIme : InputMethodService() {
         candidatesStart: Int, candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        if (selStart != newSelStart || selEnd != newSelEnd) replaceApproval = null
+        if (selStart != newSelStart || selEnd != newSelEnd) {
+            replaceApproval = null
+            cursorRevision++
+        }
         selStart = newSelStart
         selEnd = newSelEnd
         render()
@@ -171,6 +182,7 @@ class JarvisIme : InputMethodService() {
 
     private fun addDemo() {
         if (!canUse) return
+        clearCommandWait()
         confirmDrop = false
         val token = draft.start() ?: return
         val phrases = listOf("こんにちは。", "JARVISの音声入力テストです。", "VueとTypeScriptを使っています。")
@@ -178,6 +190,7 @@ class JarvisIme : InputMethodService() {
         render("デモ文を追加（マイクは使いません）")
     }
     private fun discardDraft() {
+        clearCommandWait()
         replaceApproval = null
         if (!canUse || draft.activeToken != null || draft.text.isEmpty()) return
         if (confirmDrop) {
@@ -189,9 +202,20 @@ class JarvisIme : InputMethodService() {
             render("もう一度押すと破棄します")
         }
     }
-    private fun commitDraft() {
+    private fun commitDraft(fromVoice: Boolean = false) {
         if (!canUse || draft.activeToken != null) return
+        clearCommandWait()
         confirmDrop = false
+        if (draft.text.isEmpty()) {
+            replaceApproval = null
+            render("確定する下書きがありません")
+            return
+        }
+        if (fromVoice && !cursor().canConfirm(cursorAtRecording)) {
+            replaceApproval = null
+            render("音声では確定できません。カーソルと選択範囲を確認してください")
+            return
+        }
         if (selStart < 0 || selEnd < 0) {
             render("入力欄にカーソルを置いてください")
             return
@@ -220,7 +244,8 @@ class JarvisIme : InputMethodService() {
             render("JARVISアプリでマイクを許可してください")
             return
         }
-        val token = draft.start() ?: return
+        val token = draft.start(forVoice = true) ?: return
+        cursorAtRecording = cursor()
         for (rate in intArrayOf(16000, 48000, 44100)) {
             val channel = AudioFormat.CHANNEL_IN_MONO
             val format = AudioFormat.ENCODING_PCM_16BIT
@@ -311,15 +336,52 @@ class JarvisIme : InputMethodService() {
                 val text = response.getOrNull()
                 if (text.isNullOrBlank()) {
                     draft.cancelCapture()
+                    clearCommandWait()
+                    cursorAtRecording = null
                     val errorCode = response.exceptionOrNull()?.message
                         ?.takeIf { it.matches(Regex("Gateway HTTP [0-9]{3}")) }
                     render(if (errorCode != null) "中継エラー：$errorCode" else "結果なし、または中継に接続できません")
                 } else {
-                    draft.finish(token, text)
-                    render(if (live) "文字起こしを下書きに追加（入力欄には未反映）" else "Macから模擬応答が届きました（実文字起こしなし）")
+                    if (live) handleSpeechFinal(token, text)
+                    else {
+                        clearCommandWait()
+                        draft.finish(token, text)
+                        render("Macから模擬応答が届きました（実文字起こしなし）")
+                    }
+                    cursorAtRecording = null
                 }
             }
         }
+    }
+
+    private fun handleSpeechFinal(token: Long, text: String) {
+        val result = draft.finishSpeech(token, text, SystemClock.elapsedRealtime())
+        if (result == VoiceResult.STALE) return
+        handler.removeCallbacks(commandWaitTimeout)
+        replaceApproval = null
+        when (result) {
+            VoiceResult.CONFIRM -> commitDraft(fromVoice = true)
+            VoiceResult.WAITING -> {
+                handler.postDelayed(commandWaitTimeout, DraftSession.COMMAND_WAIT_MILLIS)
+                render("コマンド待ち（10秒）。普段は「ジャービス、確定」のように続けて話せます")
+            }
+            VoiceResult.APPENDED -> render("文字起こしを下書きに追加（入力欄には未反映）")
+            VoiceResult.NO_TEXT -> render("文字を追加できませんでした。下書きは保持しました")
+            VoiceResult.UNKNOWN -> render("対応していないコマンドです。下書きは変更していません")
+            VoiceResult.UNDONE -> render("直前の変更を取り消しました")
+            VoiceResult.NO_UNDO -> render("取り消す変更がありません")
+            VoiceResult.REPLACED -> render("下書きの語句を置き換えました")
+            VoiceResult.NOT_FOUND -> render("下書きに置き換え対象が見つかりません")
+            VoiceResult.AMBIGUOUS -> render("対象が複数あります。前後の語を含めて指定してください")
+            VoiceResult.UNCHANGED -> render("同じ語句のため、置き換えていません")
+            VoiceResult.TOO_LONG -> render("置き換えると文字数の上限を超えます。下書きは保持しました")
+            VoiceResult.STALE -> Unit
+        }
+    }
+
+    private fun clearCommandWait() {
+        draft.clearCommandWait()
+        handler.removeCallbacks(commandWaitTimeout)
     }
 
     private fun releaseRecorder() {
@@ -334,6 +396,8 @@ class JarvisIme : InputMethodService() {
     }
 
     private fun stopCapture() {
+        clearCommandWait()
+        cursorAtRecording = null
         draft.cancelCapture()
         handler.removeCallbacks(captureTimeout)
         releaseRecorder()
@@ -354,8 +418,8 @@ class JarvisIme : InputMethodService() {
             if (draft.partial.isNotEmpty()) append("\n認識途中：${draft.partial}")
         }
         present?.apply {
-            voice.isEnabled = active && idle && draft.text.length < 4000
-            demo.isEnabled = voice.isEnabled
+            voice.isEnabled = active && idle
+            demo.isEnabled = voice.isEnabled && draft.text.length < 4000
             pause.text = if (pendingWav == null) "録音を終了" else "録音を破棄"
             pause.isEnabled = active && !idle && !finishingVoice
             send.isEnabled = active && pendingWav != null && !finishingVoice
