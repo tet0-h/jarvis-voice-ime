@@ -2,13 +2,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode="${1:-mock}"
-case "$mode" in
-    mock) ;;
-    gemini)
+profile="${2:-single}"
+max_requests=1
+if [[ $# -gt 2 ]]; then echo 'Too many arguments.' >&2; exit 2; fi
+case "$mode:$profile" in
+    mock:single) ;;
+    gemini:single|gemini:session)
         [ -n "${GEMINI_API_KEY:-}" ] || { echo 'Set GEMINI_API_KEY privately on your Mac first.' >&2; exit 1; }
         [ "${JARVIS_CONFIRM_GEMINI:-}" = YES ] || { echo 'Gemini mode requires JARVIS_CONFIRM_GEMINI=YES (real audio and a billable API call).' >&2; exit 1; }
+        if [[ "$profile" == session ]]; then max_requests=8; fi
         ;;
-    *) echo 'Usage: bash scripts/start-usb.sh [mock|gemini]' >&2; exit 2 ;;
+    *) echo 'Usage: bash scripts/start-usb.sh [mock|gemini [single|session]]' >&2; exit 2 ;;
 esac
 command -v openssl >/dev/null
 command -v node >/dev/null
@@ -22,16 +26,22 @@ umask 077
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/jarvis-usb.XXXXXX")"
 bridged=no
 written=no
+gateway_pid=
 cleanup() {
-    if [ "$bridged" = yes ]; then "${adb[@]}" reverse --remove tcp:8787 >/dev/null 2>&1 || true; fi
+    if [[ -n "$gateway_pid" ]]; then
+        kill -TERM "$gateway_pid" 2>/dev/null || true
+        wait "$gateway_pid" 2>/dev/null || true
+    fi
     if [ "$written" = yes ]; then
         "${adb[@]}" shell "run-as $pkg rm -f files/jarvis-mode files/jarvis-usb-cert.pem files/jarvis-usb-token" >/dev/null 2>&1 || true
     fi
+    if [ "$bridged" = yes ]; then "${adb[@]}" reverse --remove tcp:8787 >/dev/null 2>&1 || true; fi
     rm -rf -- "$tmp"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 cat >"$tmp/tls.cnf" <<'CERT'
 [req]
 distinguished_name=dn
@@ -56,6 +66,11 @@ printf '%s\n' "$JARVIS_GATEWAY_TOKEN" | "${adb[@]}" shell -T "run-as $pkg sh -c 
 printf '%s\n' "$mode" | "${adb[@]}" shell -T "run-as $pkg sh -c 'umask 077; cat > files/jarvis-mode'"
 echo "Mode: $mode. Keep USB connected. Ctrl+C cleans up."
 export JARVIS_GATEWAY_TOKEN
-export JARVIS_MODE="$mode" PORT=8787 JARVIS_TLS_CERT="$tmp/cert.pem" JARVIS_TLS_KEY="$tmp/key.pem" JARVIS_MAX_REQUESTS=1
+export JARVIS_MODE="$mode" PORT=8787 JARVIS_TLS_CERT="$tmp/cert.pem" JARVIS_TLS_KEY="$tmp/key.pem" JARVIS_MAX_REQUESTS="$max_requests"
 if [ "$mode" = mock ]; then unset GEMINI_API_KEY; fi
-node gateway/server.mjs
+node gateway/server.mjs &
+gateway_pid=$!
+status=0
+wait "$gateway_pid" || status=$?
+gateway_pid=
+exit "$status"

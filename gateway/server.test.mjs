@@ -94,3 +94,86 @@ test('provider timeout fails closed without retry', async()=>{
   },'gemini');
   assert.equal(count,1); assert.deepEqual(log,['Gemini request timed out']);
 });
+
+test('one session handles dictation, replace, undo and commit; failed attempts never retry', async()=>{
+  const clips = ['今日はバイトの話です', 'ジャービス、バイトをViteに変更',
+    'ジャービス、元に戻して', 'ジャービス、確定'];
+  const progress = [];
+  let calls = 0;
+  await run(gateway({token,mode:'gemini',geminiKey:'test-placeholder',maxRequests:8,
+    onAttempt:(n,max)=>progress.push([n,max]),
+    fetchImpl:async()=>{
+      calls++;
+      if (calls === 2) return new Response('{}',{status:503});
+      return new Response(JSON.stringify(completion(clips[Math.min(calls > 2 ? calls - 2 : 0, 3)])));
+    },
+  }), async request=>{
+    const first = await request();
+    assert.equal(first.status,200);
+    assert.equal(await first.text(),clips[0]+'。');
+    assert.equal((await request()).status,502);
+    assert.equal(calls,2);
+    for (const clip of clips.slice(1)) {
+      const res=await request();
+      assert.equal(res.status,200);
+      assert.equal(await res.text(),clip+'。');
+    }
+    assert.equal((await request(Buffer.alloc(48))).status,400);
+    for (let i=0;i<3;i++) assert.equal((await request()).status,200);
+    assert.equal((await request()).status,429);
+  },'gemini');
+  assert.equal(calls,8);
+  assert.deepEqual(progress,Array.from({length:8},(_,i)=>[i+1,8]));
+});
+
+test('only one provider request may be in flight', async()=>{
+  let enter, release;
+  const entered = new Promise(resolve => {enter = resolve;});
+  const pending = new Promise(resolve => {release = resolve;});
+  let calls=0;
+  await run(gateway({token,mode:'gemini',geminiKey:'test-placeholder',maxRequests:8,
+    fetchImpl:async()=>{calls++;enter();await pending;return new Response(JSON.stringify(completion('テスト')));},
+  }), async request=>{
+    const first = request();
+    try {
+      await entered;
+      const busy=await request();
+      assert.equal(busy.status,429);
+      assert.equal(await busy.text(),'request in progress');
+      assert.equal(calls,1);
+    } finally { release(); }
+    assert.equal((await first).status,200);
+    assert.equal((await request()).status,200);
+  },'gemini');
+  assert.equal(calls,2);
+});
+
+test('session expires at the time limit, including while a clip is being uploaded', async()=>{
+  let clock = 100;
+  let nowCalls = 0;
+  let providerCalls = 0;
+  await run(gateway({token,mode:'gemini',geminiKey:'test-placeholder',maxRequests:8,sessionMs:200,
+    now:()=> (++nowCalls === 3 ? 300 : clock),
+    fetchImpl:async()=>{providerCalls++;throw Error('must not reach provider');},
+  }),async request=>{
+    const during=await request();
+    assert.equal(during.status,410);
+    assert.equal(await during.text(),'session expired');
+    clock=300;
+    assert.equal((await request()).status,410);
+  },'gemini');
+  assert.equal(providerCalls,0);
+});
+
+test('without the explicit session profile, the gateway defaults to one call', async()=>{
+  let calls=0;
+  await run(gateway({token,mode:'gemini',geminiKey:'test-placeholder',
+    fetchImpl:async()=>{calls++;return new Response(JSON.stringify(completion('テスト')));},
+  }),async request=>{
+    assert.equal((await request()).status,200);
+    assert.equal((await request()).status,429);
+  },'gemini');
+  assert.equal(calls,1);
+  assert.throws(()=>gateway({token,maxRequests:9}));
+  assert.throws(()=>gateway({token,sessionMs:600_001}));
+});

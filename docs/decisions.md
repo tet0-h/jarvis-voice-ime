@@ -18,3 +18,9 @@
 ## フェーズ1: Geminiへの切替
 AURAの短い録音に対し、Gemini 3.5 TranscribeのInteractions APIを採用。WAVをインラインで送り、ファイルアップロード、状態保存、自動再試行を使わない。日本語（ja-JP）の逐語モードとし、出力は下書きのみ。USBには専用の `gemini` モードを追加し、旧OpenAI版やモック表示でGeminiの実呼び出しが発生しないようにした。
 根拠: [公式文字起こしガイド](https://aistudio.google.com/docs/transcribe)、[Interactionsの保存と保持](https://aistudio.google.com/docs/interactions-overview#data-storage-retention)。
+
+## フェーズ3: 1回のUSB中継で複数の発話
+
+APKの送信操作とUSBプロトコルは変更しない。既定は1回、`--session` を指定した場合のみ10分間・最大8回とし、失敗したAPI試行も数える。処理は1リクエストずつ。起動中は事業者の自動呼び出しや再試行を行わず、音声や文章もログに出さない。終了時は自分が起動した中継だけを停止し、アプリの一時ファイルとUSB転送を片付ける。既存のADB転送は上書きしない。
+
+短い録音4回（入力・置換・Undo・確定）を、1回の中継起動と同じ入力欄で完了することが次の実機ゲート。用語ヒント、連続録音、AI編集、Macなしの接続は別ステップで検証する。
