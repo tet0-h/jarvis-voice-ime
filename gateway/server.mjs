@@ -62,6 +62,9 @@ export function gateway({
     if (busy) { send(429, 'request in progress'); return; }
     if (mode === 'gemini' && chargedCalls >= maxRequests) { send(429, 'session request limit reached'); return; }
     busy = true;
+    const disconnected = new AbortController();
+    const abort = () => { if (!res.writableEnded) disconnected.abort(); };
+    res.once('close', abort);
     const frames = [];
     let wav;
     let phase = 'upload';
@@ -82,7 +85,7 @@ export function gateway({
       phase = 'upstream';
       onAttempt(chargedCalls, maxRequests);
       const response = await fetchImpl(geminiUrl, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+        method: 'POST', redirect: 'error', signal: AbortSignal.any([disconnected.signal, AbortSignal.timeout(10000)]),
         headers: {
           'x-goog-api-key': geminiKey, 'Content-Type': 'application/json',
           'Api-Revision': '2026-05-20',
@@ -117,7 +120,7 @@ export function gateway({
       }
       send(200, text);
     } catch (err) {
-      if (mode === 'gemini') {
+      if (mode === 'gemini' && !disconnected.signal.aborted) {
         const timedOut = err?.name === 'TimeoutError' || err?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT';
         diagnostic(phase === 'upload' ? 'USB upload interrupted'
           : timedOut ? 'Gemini request timed out'
@@ -125,6 +128,7 @@ export function gateway({
       }
       send(502, 'transcription unavailable');
     } finally {
+      res.off('close', abort);
       frames.forEach(chunk => chunk.fill(0));
       wav?.fill(0);
       busy = false;

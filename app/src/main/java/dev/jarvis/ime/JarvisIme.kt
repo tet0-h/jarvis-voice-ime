@@ -29,6 +29,25 @@ class JarvisIme : InputMethodService() {
     private var pendingWav: ByteArray? = null
     private var pendingLive = false
     private var preparedAt = 0L
+    private var consentUntil = 0L
+    private var guidedFeedback = ""
+    private val consentTimeout = Runnable {
+        if (consentUntil != 0L && now() >= consentUntil) {
+            consentUntil = 0
+            render("マイク OFF")
+        }
+    }
+    private var guided: GuidedSession? = null
+    private var gate: UtteranceGate? = null
+    private var segmentAt = 0L
+    private var upload: UsbUpload? = null
+    private val sessionTimeout = Runnable {
+        stopCapture()
+        render("音声セッション終了：時間上限。下書きは保持しました")
+    }
+    private fun now() = SystemClock.elapsedRealtime()
+    private fun microphoneAllowed() =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     private val worker = Executors.newSingleThreadExecutor()
     private var recorder: AudioRecord? = null
     private var pcm: PcmCapture? = null
@@ -39,17 +58,52 @@ class JarvisIme : InputMethodService() {
         override fun run() {
             val source = recorder ?: return
             val buffer = pcm ?: return
-            if (!canUse || captureToken != draft.activeToken) { stopCapture(); return }
+            if (!canUse || captureToken != draft.activeToken || !microphoneAllowed()) {
+                stopCapture()
+                render("録音を停止しました")
+                return
+            }
             val n = try { source.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING) }
                 catch (_: RuntimeException) { -1 }
             if (n < 0) { stopCapture(); render("録音エラー：下書きは保持しました"); return }
-            buffer.add(samples, n)
-            samples.fill(0)
-            if (SystemClock.elapsedRealtime() - started >= 8000) finishCapture()
-            else {
-                render("録音中（最大8秒）・ピーク ${buffer.peak * 100 / 32768}%")
-                handler.postDelayed(this, 40)
+            val detector = gate
+            if (detector == null) {
+                buffer.add(samples, n)
+                samples.fill(0)
+                if (now() - started >= 8000) finishCapture()
+                else {
+                    render("録音中（最大8秒）・ピーク ${buffer.peak * 100 / 32768}%")
+                    handler.postDelayed(this, 40)
+                }
+                return
             }
+            val tick = now()
+            val session = guided ?: return
+            if (!session.canSend(tick) || session.idle(tick)) {
+                samples.fill(0)
+                stopCapture()
+                render("音声セッション終了：時間上限。下書きは保持しました")
+                return
+            }
+            val wasStarted = detector.started
+            val result = detector.accept(samples, n)
+            if (detector.started) {
+                if (!wasStarted) segmentAt = tick
+                buffer.add(samples, n)
+            }
+            samples.fill(0)
+            if (result == GateResult.END ||
+                (detector.hasSpeech && tick - segmentAt >= 7750)) {
+                finishCapture()
+                return
+            }
+            if (result == GateResult.DROP) {
+                buffer.clear()
+                gate = UtteranceGate(source.sampleRate)
+            }
+            val prefix = if (gate?.started == true) "発話を録音中" else "次の発話を待っています"
+            render(listOf(guidedFeedback, "$prefix（無音で区切り、Geminiへ自動送信）").filter { it.isNotEmpty() }.joinToString("\n"))
+            handler.postDelayed(this, 40)
         }
     }
     private var safe = false
@@ -79,7 +133,7 @@ class JarvisIme : InputMethodService() {
     }
     private data class Widgets(
         val voice: Button, val demo: Button, val pause: Button,
-        val undo: Button, val discard: Button, val commit: Button, val send: Button
+        val undo: Button, val discard: Button, val commit: Button, val send: Button, val guided: Button
     )
     private val canUse get() = visible && safe && currentInputConnection != null
 
@@ -120,14 +174,16 @@ class JarvisIme : InputMethodService() {
         val undo = btn("ひとつ戻す") { clearCommandWait(); confirmDrop = false; if (canUse && draft.undoLast()) render("直前の変更を取り消しました") }
         val discard = btn("下書きを破棄") { discardDraft() }
         val commit = btn("入力欄に確定") { commitDraft() }
+        val guidedButton = btn("音声セッション（試験）") { startGuided() }
         row(voice, demo, pause)
+        row(guidedButton)
         row(undo, discard, commit)
         row(send, btn("IME切替") {
             stopCapture()
             render("マイク OFF")
             getSystemService(InputMethodManager::class.java)?.showInputMethodPicker()
         })
-        present = Widgets(voice, demo, pause, undo, discard, commit, send)
+        present = Widgets(voice, demo, pause, undo, discard, commit, send, guidedButton)
         render()
         return ScrollView(this).apply { addView(panel) }
     }
@@ -162,7 +218,10 @@ class JarvisIme : InputMethodService() {
         }
         selStart = newSelStart
         selEnd = newSelEnd
-        render()
+        if (guided != null && (oldSelStart != newSelStart || oldSelEnd != newSelEnd)) {
+            stopCapture()
+            render("カーソルが移動したため音声セッションを停止しました")
+        } else render()
     }
     private fun updateEditor(info: EditorInfo?) {
         safe = info?.let { InputPolicy.allows(it.inputType, it.imeOptions) } ?: false
@@ -182,6 +241,7 @@ class JarvisIme : InputMethodService() {
 
     private fun addDemo() {
         if (!canUse) return
+        consentUntil = 0
         clearCommandWait()
         confirmDrop = false
         val token = draft.start() ?: return
@@ -230,18 +290,55 @@ class JarvisIme : InputMethodService() {
         }
         replaceApproval = null
         val connection = currentInputConnection ?: return
+        if (guided != null) stopCapture()
         val ok = draft.confirm { text ->
             try { connection.commitText(text, 1) } catch (_: RuntimeException) { false }
         }
         render(if (ok) "入力欄に反映しました（未送信）" else "入力に失敗：下書きは保持しました")
     }
 
-    @android.annotation.SuppressLint("MissingPermission")
-    private fun startVoice() {
+    private fun startGuided() {
+        if (guided != null) {
+            stopCapture()
+            render("音声セッションを停止しました（下書きは保持）")
+            return
+        }
         if (!canUse || draft.activeToken != null) return
-        confirmDrop = false
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (!microphoneAllowed()) {
             render("JARVISアプリでマイクを許可してください")
+            return
+        }
+        if (transcriber.config() != UsbConfig.Ready(true)) {
+            render("MacでGemini中継を --session 付きで起動してください")
+            return
+        }
+        if (now() >= consentUntil) {
+            consentUntil = now() + 20_000
+            handler.removeCallbacks(consentTimeout)
+            handler.postDelayed(consentTimeout, 20_000)
+            render("発話をGemini（Google）へ自動送信します。最大2分・8回のAPI利用料。開始するにはもう一度押してください")
+            return
+        }
+        consentUntil = 0
+        guidedFeedback = ""
+        guided = GuidedSession(now())
+        handler.postDelayed(sessionTimeout, 120_000)
+        startVoice(inSession = true)
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun startVoice(inSession: Boolean = false) {
+        if (!canUse || draft.activeToken != null) return
+        consentUntil = 0
+        confirmDrop = false
+        if (!microphoneAllowed()) {
+            stopCapture()
+            render("JARVISアプリでマイクを許可してください")
+            return
+        }
+        if (inSession && (guided?.canSend(now()) != true || transcriber.config() != UsbConfig.Ready(true))) {
+            stopCapture()
+            render("音声セッションを終了しました（下書きは保持）")
             return
         }
         val token = draft.start(forVoice = true) ?: return
@@ -264,8 +361,11 @@ class JarvisIme : InputMethodService() {
             recorder = source
             captureToken = token
             pcm = PcmCapture(rate, 8)
-            started = SystemClock.elapsedRealtime()
-            render("録音中（最大8秒・まだ送信しません）")
+            started = now()
+            gate = if (inSession) UtteranceGate(rate) else null
+            guided?.beginListening(started)
+            render(if (inSession) "次の発話を待っています（Geminiへ自動送信）"
+                else "録音中（最大8秒・まだ送信しません）")
             handler.post(collect)
             return
         }
@@ -275,7 +375,10 @@ class JarvisIme : InputMethodService() {
 
     private fun pauseVoice() {
         if (!canUse) return
-        if (recorder != null) finishCapture()
+        if (guided != null) {
+            stopCapture()
+            render("音声セッションを停止しました（下書きは保持）")
+        } else if (recorder != null) finishCapture()
         else if (pendingWav != null) {
             stopCapture()
             render("録音を破棄しました")
@@ -294,7 +397,7 @@ class JarvisIme : InputMethodService() {
             return
         }
         val config = transcriber.config()
-        if (config !is UsbConfig.Ready) {
+        if (config !is UsbConfig.Ready || (guided != null && (!config.live || !microphoneAllowed()))) {
             buffer.clear()
             stopCapture()
             render("Macの中継を起動してから録音してください")
@@ -303,7 +406,11 @@ class JarvisIme : InputMethodService() {
         pendingWav = buffer.wav()
         buffer.clear()
         pendingLive = config.live
-        preparedAt = SystemClock.elapsedRealtime()
+        preparedAt = now()
+        if (guided != null) {
+            sendWav()
+            return
+        }
         handler.postDelayed(captureTimeout, 30000)
         render(if (config.live) "録音終了：Gemini（Google）へ送信できます。API利用料がかかります"
             else "録音終了：次のボタンでMacへ送信（模擬応答・APIなし）")
@@ -319,25 +426,37 @@ class JarvisIme : InputMethodService() {
             render("中継設定が変わったか、録音が時間切れです。録音し直してください")
             return
         }
+        val session = guided
+        if (session != null && (!liveAllowedForSession(config) || !session.reserve(now()))) {
+            stopCapture()
+            render("音声セッションを終了しました（下書きは保持）")
+            return
+        }
         val live = pendingLive
+        val sending = UsbUpload()
+        upload = sending
         pendingWav = null
         handler.removeCallbacks(captureTimeout)
         finishingVoice = true
         render(if (live) "Geminiで文字起こし中" else "Macの中継から模擬応答を待っています")
         handler.postDelayed(captureTimeout, 22000)
         worker.execute {
-            val response = try { Result.success(transcriber.transcribe(wav, live)) }
+            val response = try { Result.success(transcriber.transcribe(wav, live, sending)) }
                 catch (error: Exception) { Result.failure(error) }
                 finally { wav.fill(0) }
             handler.post {
-                if (draft.activeToken != token || !canUse) return@post
+                if (draft.activeToken != token || upload !== sending) return@post
+                upload = null
+                if (!canUse || (session != null && (!microphoneAllowed() || session.expired(now())))) {
+                    stopCapture()
+                    render("音声入力を停止しました（下書きは保持）")
+                    return@post
+                }
                 handler.removeCallbacks(captureTimeout)
                 finishingVoice = false
                 val text = response.getOrNull()
                 if (text.isNullOrBlank()) {
-                    draft.cancelCapture()
-                    clearCommandWait()
-                    cursorAtRecording = null
+                    stopCapture()
                     val errorCode = response.exceptionOrNull()?.message
                         ?.takeIf { it.matches(Regex("Gateway HTTP [0-9]{3}")) }
                     render(if (errorCode != null) "中継エラー：$errorCode" else "結果なし、または中継に接続できません")
@@ -349,10 +468,23 @@ class JarvisIme : InputMethodService() {
                         render("Macから模擬応答が届きました（実文字起こしなし）")
                     }
                     cursorAtRecording = null
+                    if (session != null && guided === session) {
+                        val outcome = message
+                        if (session.canSend(now())) {
+                            guidedFeedback = outcome
+                            startVoice(inSession = true)
+                            if (guided === session) render("$outcome\n次の発話を待っています（Geminiへ自動送信）")
+                        } else {
+                            stopCapture()
+                            render("$outcome。音声セッション終了：上限に達しました")
+                        }
+                    }
                 }
             }
         }
     }
+
+    private fun liveAllowedForSession(config: UsbConfig.Ready) = config.live && microphoneAllowed()
 
     private fun handleSpeechFinal(token: Long, text: String) {
         val result = draft.finishSpeech(token, text, SystemClock.elapsedRealtime())
@@ -396,6 +528,14 @@ class JarvisIme : InputMethodService() {
     }
 
     private fun stopCapture() {
+        consentUntil = 0
+        guided = null
+        guidedFeedback = ""
+        gate = null
+        handler.removeCallbacks(consentTimeout)
+        handler.removeCallbacks(sessionTimeout)
+        upload?.cancel()
+        upload = null
         clearCommandWait()
         cursorAtRecording = null
         draft.cancelCapture()
@@ -420,8 +560,15 @@ class JarvisIme : InputMethodService() {
         present?.apply {
             voice.isEnabled = active && idle
             demo.isEnabled = voice.isEnabled && draft.text.length < 4000
-            pause.text = if (pendingWav == null) "録音を終了" else "録音を破棄"
-            pause.isEnabled = active && !idle && !finishingVoice
+            pause.text = if (this@JarvisIme.guided != null) "セッション停止"
+                else if (pendingWav == null) "録音を終了" else "録音を破棄"
+            pause.isEnabled = active && !idle && (!finishingVoice || this@JarvisIme.guided != null)
+            guided.isEnabled = active && (idle || this@JarvisIme.guided != null)
+            guided.text = when {
+                this@JarvisIme.guided != null -> "セッションを停止"
+                now() < consentUntil -> "同意して開始（Geminiへ送信）"
+                else -> "音声セッション（試験）"
+            }
             send.isEnabled = active && pendingWav != null && !finishingVoice
             send.text = if (pendingWav != null && pendingLive) "Geminiへ送信" else "Macへ送信"
             undo.isEnabled = active && idle && draft.text.isNotEmpty()

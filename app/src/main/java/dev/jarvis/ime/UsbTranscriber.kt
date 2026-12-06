@@ -15,6 +15,30 @@ internal sealed interface UsbConfig {
     data object Missing : UsbConfig
 }
 
+internal class UsbUpload {
+    private val cancelled = java.util.concurrent.atomic.AtomicBoolean()
+    private val connection = java.util.concurrent.atomic.AtomicReference<HttpsURLConnection?>()
+
+    fun check() {
+        if (cancelled.get() || Thread.currentThread().isInterrupted) throw IOException("Cancelled")
+    }
+
+    fun attach(value: HttpsURLConnection) {
+        connection.set(value)
+        check()
+    }
+
+    fun detach() { connection.set(null) }
+
+    fun cancel() {
+        cancelled.set(true)
+        connection.getAndSet(null)?.let { active ->
+            // Do not wait for a blocked TLS/socket operation on the IME thread.
+            Thread({ runCatching { active.disconnect() } }, "jarvis-usb-cancel").start()
+        }
+    }
+}
+
 internal class UsbTranscriber(private val context: Context) {
     fun config(): UsbConfig = try {
         val mode = context.openFileInput("jarvis-mode").bufferedReader().use { it.readLine() }
@@ -24,8 +48,8 @@ internal class UsbTranscriber(private val context: Context) {
         } else UsbConfig.Missing
     } catch (_: IOException) { UsbConfig.Missing }
 
-    fun transcribe(wav: ByteArray, live: Boolean): String {
-        if (Thread.currentThread().isInterrupted) throw IOException("Cancelled")
+    fun transcribe(wav: ByteArray, live: Boolean, upload: UsbUpload): String {
+        upload.check()
         val cert = context.openFileInput("jarvis-usb-cert.pem").use {
             CertificateFactory.getInstance("X.509").generateCertificate(it)
         }
@@ -39,6 +63,7 @@ internal class UsbTranscriber(private val context: Context) {
         val tls = SSLContext.getInstance("TLS").apply { init(null, trust.trustManagers, null) }
         val c = URL("https://127.0.0.1:8787/v1/transcribe").openConnection(Proxy.NO_PROXY) as HttpsURLConnection
         try {
+            upload.attach(c)
             c.sslSocketFactory = tls.socketFactory // Only trust the cert provisioned over ADB.
             c.connectTimeout = 3000
             c.readTimeout = 15000
@@ -49,8 +74,9 @@ internal class UsbTranscriber(private val context: Context) {
             c.setRequestProperty("Content-Type", "audio/wav")
             c.setRequestProperty("X-Jarvis-Mode", if (live) "gemini" else "mock")
             c.setFixedLengthStreamingMode(wav.size)
+            upload.check()
             c.outputStream.use {
-                if (Thread.currentThread().isInterrupted) throw IOException("Cancelled")
+                upload.check()
                 it.write(wav)
             }
             if (c.responseCode != 200) throw IOException("Gateway HTTP ${c.responseCode}")
@@ -65,7 +91,10 @@ internal class UsbTranscriber(private val context: Context) {
                 }
                 text.toString().trim()
             }
-        } finally { c.disconnect() }
+        } finally {
+            upload.detach()
+            c.disconnect()
+        }
     }
 }
 

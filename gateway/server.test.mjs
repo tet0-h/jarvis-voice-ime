@@ -14,7 +14,7 @@ async function run(server, body, mode = "mock") {
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
   try {
     const url = 'http://127.0.0.1:' + server.address().port + '/v1/transcribe';
-    await body((audio=wav(), key=token, requestedMode=mode)=> fetch(url,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'audio/wav','X-Jarvis-Mode':requestedMode},body:audio}));
+    await body((audio=wav(), key=token, requestedMode=mode,signal)=> fetch(url,{signal,method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'audio/wav','X-Jarvis-Mode':requestedMode},body:audio}));
   } finally { await new Promise(resolve=>server.close(resolve)); }
 }
 test('canonical WAV accepts valid data and rejects non-mono audio', () => {
@@ -94,6 +94,30 @@ test('does not accept empty, incomplete, or oversized transcription', async()=>{
     assert.deepEqual(log,['Gemini response: no valid transcript']);
   }
 });
+test('disconnecting the USB client cancels the active upstream request', {timeout: 3000}, async () => {
+  const client = new AbortController();
+  let started;
+  let stopped;
+  const upstreamStarted = new Promise(resolve => { started = resolve; });
+  const upstreamStopped = new Promise(resolve => { stopped = resolve; });
+  await run(gateway({token,mode:'gemini',geminiKey:'test-placeholder',fetchImpl:async(_url,{signal})=>{
+    started();
+    return new Promise((_,reject)=>{
+      signal.addEventListener('abort',()=>{ stopped(); reject(signal.reason); },{once:true});
+    });
+  }}), async request=>{
+    const pending = request(wav(), token, 'gemini', client.signal);
+    const rejected = assert.rejects(pending, {name:'AbortError'});
+    await upstreamStarted;
+    client.abort();
+    await rejected;
+    await Promise.race([upstreamStopped, new Promise((_,reject)=>{
+      const timer = setTimeout(()=>reject(new Error('upstream was not cancelled')), 1500);
+      timer.unref();
+    })]);
+  }, 'gemini');
+});
+
 test('provider timeout fails closed without retry', async()=>{
   let count=0; const log=[];
   await run(gateway({token,mode:'gemini',geminiKey:'test-placeholder',maxRequests:1,diagnostic:s=>log.push(s),
