@@ -46,7 +46,7 @@ test('Gemini gets inline WAV with no storage and one call; other modes cannot re
     assert.equal(body.model,'models/gemini-3.5-transcribe');
     assert.equal(body.store,false);
     assert.deepEqual(body.generation_config.transcription_config,
-      {language_codes:['ja-JP'], mode:{type:'verbatim'}});
+      {language_codes:['ja-JP'], mode:{type:'verbatim'}, custom_vocabulary:['ジャービス']});
     assert.deepEqual(body.input,[{type:'audio',mime_type:'audio/wav',data:wav().toString('base64')}]);
     return new Response(JSON.stringify(completion('こんにちは')));
   }}),async request=>{
@@ -57,6 +57,15 @@ test('Gemini gets inline WAV with no storage and one call; other modes cannot re
     assert.equal((await request()).status,429);
   }, 'gemini');
   assert.equal(count,1);
+});
+test('a vocabulary hint does not rewrite a similar-sounding transcript in the gateway', async () => {
+  await run(gateway({token,mode:'gemini',geminiKey:'test-placeholder',
+    fetchImpl:async()=>new Response(JSON.stringify(completion('ジャミスの話です'))),
+  }),async request=>{
+    const res=await request();
+    assert.equal(res.status,200);
+    assert.equal(await res.text(),'ジャミスの話です。');
+  },'gemini');
 });
 test('refuses Gemini without its own key and refuses old live mode', () => {
   assert.throws(() => gateway({token,mode:'gemini'}));

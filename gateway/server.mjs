@@ -92,7 +92,11 @@ export function gateway({
           store: false,
           input: [{type: 'audio', mime_type: 'audio/wav', data: wav.toString('base64')}],
           generation_config: {
-            transcription_config: {language_codes: ['ja-JP'], mode: {type: 'verbatim'}},
+            transcription_config: {
+              language_codes: ['ja-JP'],
+              mode: {type: 'verbatim'},
+              custom_vocabulary: ['ジャービス'],
+            },
           },
         }),
       });
