@@ -140,9 +140,13 @@ class JarvisIme : InputMethodService() {
                 buffer.clear()
                 gate = UtteranceGate(source.sampleRate)
             }
-            val prefix = if (gate?.started == true) "発話を録音中" else "次の発話を待っています"
+            val speechDetected = gate?.started == true
+            val prefix = if (speechDetected) "発話を録音中" else "次の発話を待っています"
             if (testing) render("自動：$prefix（端末内のみ）")
-            else render(listOf(guidedFeedback, "$prefix（無音で区切り、${destination}へ自動送信）").filter { it.isNotEmpty() }.joinToString("\n"))
+            else if (personalSession) {
+                // Keep the last result separate from the live microphone state.
+                if (speechDetected != wasStarted) render()
+            } else render(listOf(guidedFeedback, "$prefix（無音で区切り、${destination}へ自動送信）").filter { it.isNotEmpty() }.joinToString("\n"))
             handler.postDelayed(this, 40)
         }
     }
@@ -159,9 +163,13 @@ class JarvisIme : InputMethodService() {
         }
     }
     private var fakeIndex = 0
-    private var message = "マイク OFF"
+    private var message = ""
+    private val personalSession get() = sessionConfig?.route == GatewayRoute.PERSONAL
     private var stateText: TextView? = null
-    private var previewText: TextView? = null
+    private var microphoneText: TextView? = null
+    private var feedbackText: TextView? = null
+    private var previewLabel: TextView? = null
+    private var preview: DraftPreviewView? = null
     private var present: Widgets? = null
     private var testToolsExpanded = false
     private var endpointDetails = ""
@@ -187,15 +195,28 @@ class JarvisIme : InputMethodService() {
             setPadding(dp(12), dp(8), dp(12), dp(8))
             setBackgroundColor(Color.rgb(14, 24, 32))
         }
-        stateText = TextView(this).apply { setTextColor(Color.rgb(142, 240, 246)); textSize = 16f }
-        previewText = TextView(this).apply {
-            textSize = 21f
+        stateText = TextView(this).apply {
+            textSize = 22f
+            setTextColor(Color.rgb(142, 240, 246))
+        }
+        microphoneText = TextView(this).apply {
+            textSize = 14f
             setTextColor(Color.WHITE)
-            maxLines = 4
-            isSaveEnabled = false
         }
         panel.addView(stateText)
-        panel.addView(previewText)
+        panel.addView(microphoneText)
+
+        feedbackText = TextView(this).apply {
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            isSaveEnabled = false
+        }
+        previewLabel = TextView(this).apply {
+            text = "下書き（未確定）"
+            textSize = 14f
+            setTextColor(Color.rgb(180, 211, 217))
+        }
+        preview = DraftPreviewView(this)
         fun btn(label: String, action: () -> Unit) = Button(this).apply {
             text = label
             isAllCaps = false
@@ -235,7 +256,11 @@ class JarvisIme : InputMethodService() {
                 } else render()
             }
         }
+        // Start/stop stays above the result and draft, whose contents may change size.
         rowIn(panel, personalButton)
+        panel.addView(feedbackText)
+        panel.addView(previewLabel)
+        preview?.let { panel.addView(it, LinearLayout.LayoutParams(-1, it.previewHeight)) }
         rowIn(panel, undo, discard, commit)
         rowIn(panel, btn("IME切替") {
             stopCapture()
@@ -452,6 +477,7 @@ class JarvisIme : InputMethodService() {
         }
         clearConsent()
         sessionConfig = config
+        if (personalSession) message = ""
         guidedFeedback = ""
         guided = GuidedSession(now(), if (route == GatewayRoute.CLOUD_VOICE) 4 else 8)
         handler.postDelayed(sessionTimeout, 120_000)
@@ -480,6 +506,7 @@ class JarvisIme : InputMethodService() {
         }
         val token = draft.start(forVoice = true) ?: return
         cursorAtRecording = cursor()
+        if (personalSession) render() // Preparing; recorder is published only after startRecording succeeds.
         for (rate in intArrayOf(16000, 48000, 44100)) {
             val channel = AudioFormat.CHANNEL_IN_MONO
             val format = AudioFormat.ENCODING_PCM_16BIT
@@ -505,8 +532,11 @@ class JarvisIme : InputMethodService() {
             render(when (diagnostics) {
                 DiagnosticMode.AUTO -> "自動：発話を待っています（端末内のみ）"
                 DiagnosticMode.MANUAL -> "手動：録音中（端末内のみ・最大8秒）"
-                null -> if (inSession) "次の発話を待っています（${destination}へ自動送信）"
-                    else "録音中（最大8秒・まだ送信しません）"
+                null -> when {
+                    personalSession -> message
+                    inSession -> "次の発話を待っています（${destination}へ自動送信）"
+                    else -> "録音中（最大8秒・まだ送信しません）"
+                }
             })
             handler.post(collect)
             return
@@ -659,7 +689,7 @@ class JarvisIme : InputMethodService() {
         handler.removeCallbacks(captureTimeout)
         finishingVoice = true
         render(when {
-            config.route == GatewayRoute.PERSONAL -> "Google Cloud の Gemini で文字起こし中"
+            config.route == GatewayRoute.PERSONAL -> message
             config.live -> "Geminiで文字起こし中"
             else -> "${config.destination}から模擬応答を待っています"
         })
@@ -713,7 +743,9 @@ class JarvisIme : InputMethodService() {
                         if (session.canSend(now())) {
                             guidedFeedback = outcome
                             startVoice(inSession = true)
-                            if (guided === session) render("$outcome\n次の発話を待っています（${destination}へ自動送信）")
+                            if (guided === session && !personalSession) {
+                                render("$outcome\n次の発話を待っています（${destination}へ自動送信）")
+                            }
                         } else {
                             stopCapture()
                             render("$outcome。音声セッション終了：上限に達しました")
@@ -735,12 +767,12 @@ class JarvisIme : InputMethodService() {
                 handler.postDelayed(commandWaitTimeout, DraftSession.COMMAND_WAIT_MILLIS)
                 render("コマンド待ち（10秒）。普段は「ジャービス、確定」のように続けて話せます")
             }
-            VoiceResult.APPENDED -> render("文字起こしを下書きに追加（入力欄には未反映）")
+            VoiceResult.APPENDED -> render("下書きに追加しました")
             VoiceResult.NO_TEXT -> render("文字を追加できませんでした。下書きは保持しました")
             VoiceResult.UNKNOWN -> render("対応していないコマンドです。下書きは変更していません")
             VoiceResult.UNDONE -> render("直前の変更を取り消しました")
             VoiceResult.NO_UNDO -> render("取り消す変更がありません")
-            VoiceResult.REPLACED -> render("下書きの語句を置き換えました")
+            VoiceResult.REPLACED -> render("語句を置き換えました")
             VoiceResult.NOT_FOUND -> render("下書きに置き換え対象が見つかりません")
             VoiceResult.AMBIGUOUS -> render("対象が複数あります。前後の語を含めて指定してください")
             VoiceResult.UNCHANGED -> render("同じ語句のため、置き換えていません")
@@ -794,15 +826,34 @@ class JarvisIme : InputMethodService() {
         finishingVoice = false
     }
 
+    private fun TextView.showText(value: String) {
+        if (!text.contentEquals(value)) text = value
+    }
+
     private fun render(status: String = message) {
         message = status
         val active = canUse
         val idle = draft.activeToken == null
         if (!active || !idle || diagnosticOpen) endpointDetails = ""
-        stateText?.text = if (active) status else "この欄ではテストできません"
-        previewText?.text = if (!active) "" else buildString {
-            append(if (draft.text.isEmpty()) "下書き：なし" else "下書き：${draft.text}")
-            if (draft.partial.isNotEmpty()) append("\n認識途中：${draft.partial}")
+        val voiceState = VoiceUiStatus.from(
+            active = active,
+            recorderOpen = recorder != null,
+            waitingForSpeech = gate?.started == false,
+            startingSession = guided != null,
+            transcribing = finishingVoice,
+        )
+        stateText?.showText(voiceState.label)
+        microphoneText?.showText(voiceState.microphone)
+        feedbackText?.apply {
+            // No duplicate idle label; keep consent, errors and test guidance complete.
+            val feedback = status.takeIf { active && it != "マイク OFF" }.orEmpty()
+            showText(feedback)
+            visibility = if (feedback.isEmpty()) View.GONE else View.VISIBLE
+        }
+        previewLabel?.visibility = if (active) View.VISIBLE else View.GONE
+        preview?.apply {
+            visibility = if (active) View.VISIBLE else View.GONE
+            if (active) show(draft.text, draft.partial) else clear()
         }
         diagnosticPanel?.visibility = if (active && diagnosticOpen) View.VISIBLE else View.GONE
         diagnosticButtons?.apply {
