@@ -1,0 +1,10 @@
+**
+!personal.Dockerfile
+!wav.mjs
+!cloud/
+cloud/**
+!cloud/vertex-transcribe.mjs
+!cloud/personal.mjs
+!cloud/personal-policy.mjs
+!cloud/speech.mjs
+!cloud/firestore.mjs

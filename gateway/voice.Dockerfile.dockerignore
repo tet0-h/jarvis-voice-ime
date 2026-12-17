@@ -1,0 +1,9 @@
+**
+!voice.Dockerfile
+!wav.mjs
+!interaction.mjs
+!cloud/
+cloud/**
+!cloud/voice.mjs
+!cloud/firestore.mjs
+!cloud/speech.mjs

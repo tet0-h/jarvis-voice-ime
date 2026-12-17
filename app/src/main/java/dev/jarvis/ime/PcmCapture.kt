@@ -11,12 +11,14 @@ internal class PcmCapture(private val rate: Int, seconds: Int) {
     var peak = 0
         private set
     val hasSignal get() = peak > 0
-    fun add(chunk: ShortArray, count: Int) {
-        val taken = minOf(count.coerceIn(0, chunk.size), data.size - size)
-        chunk.copyInto(data, size, 0, taken)
-        for (i in 0 until taken) peak = maxOf(peak, abs(chunk[i].toInt()))
+    val isFull get() = size == data.size
+    fun add(chunk: ShortArray, count: Int, offset: Int = 0) {
+        val taken = minOf(count.coerceIn(0, chunk.size - offset), data.size - size)
+        chunk.copyInto(data, size, offset, offset + taken)
+        for (i in offset until offset + taken) peak = maxOf(peak, abs(chunk[i].toInt()))
         size += taken
     }
+    fun playbackSamples(): ShortArray = data.copyOf(size)
     fun wav(): ByteArray = ByteBuffer.allocate(44 + size * 2).order(ByteOrder.LITTLE_ENDIAN).apply {
         put("RIFF".toByteArray(Charsets.US_ASCII)); putInt(36 + size * 2)
         put("WAVEfmt ".toByteArray(Charsets.US_ASCII)); putInt(16)

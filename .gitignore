@@ -27,3 +27,8 @@ service-account*.json
 *.mp3
 jarvis-usb-token
 jarvis-mode
+jarvis-wifi-mock
+jarvis-wifi-mock.tmp
+*.jarvis-host
+*.jarvis-voice
+host-test.sqlite*

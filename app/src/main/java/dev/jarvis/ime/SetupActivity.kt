@@ -2,6 +2,8 @@ package dev.jarvis.ime
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -16,6 +18,14 @@ import android.widget.TextView
 
 class SetupActivity : Activity() {
     private lateinit var micStatus: TextView
+    private lateinit var hostStatus: TextView
+    private val hostSettings by lazy { HostSettings(this) }
+    private lateinit var voiceStatus: TextView
+    private val voiceSettings by lazy { HostSettings(this, GatewayRoute.CLOUD_VOICE) }
+    private val personalSettings by lazy { HostSettings(this, GatewayRoute.PERSONAL) }
+    private var pending: PersonalEnrollment? = null
+    private val importRequest = 41
+    private val voiceRequest = 42
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val panel = LinearLayout(this).apply {
@@ -31,7 +41,7 @@ class SetupActivity : Activity() {
             })
         }
         panel.addView(TextView(this).apply {
-            text = "JARVIS フェーズ1\nUSB中継版です。録音の後に送信ボタンを押した場合だけMacへ送ります。"
+            text = "JARVIS 音声入力\n手動録音は送信ボタンでUSB中継へ。音声セッションは同意後、発話ごとに選択した中継（USB経由のGoogle、Wi-Fiモック、ホスト試験、クラウド Gemini 有料試験、$PERSONAL_LABEL［グローバル・Google Cloud 有料］）へ自動送信します。"
             textSize = 21f
         })
         addButton("1. キーボード設定を開く") {
@@ -60,13 +70,173 @@ class SetupActivity : Activity() {
         addField("通常欄 B（フォーカス切替確認用）", InputType.TYPE_CLASS_TEXT)
         addField("パスワード欄（入力しない）",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        fun addSettings(label: String, request: Int, settings: HostSettings): TextView {
+            val status = TextView(this)
+            panel.addView(status)
+            addButton("${label}の設定ファイルを選ぶ") {
+                val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                try {
+                    startActivityForResult(picker, request)
+                } catch (_: ActivityNotFoundException) {
+                    status.text = "この端末ではファイル選択を利用できません"
+                }
+            }
+            addButton("端末の${label}設定を削除") {
+                status.text = if (settings.clear()) "端末の設定を削除しました。失効は中継側で行ってください"
+                    else "設定を削除できませんでした"
+            }
+            return status
+        }
+        addPersonalSettings(panel)
+        hostStatus = addSettings("ホスト試験", importRequest, hostSettings)
+        voiceStatus = addSettings("クラウド Gemini（有料試験）", voiceRequest, voiceSettings)
         setContentView(ScrollView(this).apply { addView(panel) })
         panel.requestFocus()
     }
+    private fun addPersonalSettings(panel: LinearLayout) {
+        val status = TextView(this).apply {
+            text = personalSettings.read()?.let { "$PERSONAL_LABEL 登録済み" }
+                ?: "$PERSONAL_LABEL は未登録です。初回だけ専用の HTTPS 中継 URL を入力してください。"
+            isSaveEnabled = false
+        }
+        val origin = EditText(this).apply {
+            hint = "https://…run.app"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
+            isSaveEnabled = false
+        }
+        val code = TextView(this).apply {
+            setTextIsSelectable(true)
+            isSaveEnabled = false
+        }
+        val prepare = Button(this).apply { text = "登録用の照合コードを作成"; minHeight = dp(72) }
+        val finish = Button(this).apply { text = "管理者の承認後に登録"; minHeight = dp(72); isEnabled = false }
+        val remove = Button(this).apply { text = "個人用の登録をこの端末から削除"; minHeight = dp(72) }
+        fun refresh() {
+            val registered = personalSettings.read() != null
+            origin.isEnabled = !registered && pending == null
+            prepare.isEnabled = !registered
+            finish.isEnabled = pending != null
+            remove.isEnabled = true
+            code.text = pending?.publicCode.orEmpty()
+        }
+        prepare.setOnClickListener {
+            val url = origin.text.toString().trim()
+            if (!GatewayConfig.personalOrigin(url)) {
+                status.text = "専用 URL を確認してください。末尾の / は不要です。"
+                return@setOnClickListener
+            }
+            pending = PersonalEnrollment(url)
+            status.text = "$url\n照合コードを選択・コピーし、5分以内に管理者が承認してください。再作成すると前のコードは使えません。"
+            refresh()
+        }
+        finish.setOnClickListener {
+            val request = pending ?: return@setOnClickListener
+            if (!request.valid()) {
+                pending = null
+                status.text = "照合コードが期限切れです。作成し直してください。"
+                refresh()
+                return@setOnClickListener
+            }
+            AlertDialog.Builder(this)
+                .setTitle("$PERSONAL_LABEL の端末登録")
+                .setMessage("${request.origin}\n承認した中継と一致しますか？ 登録時は録音しません。音声送信には毎回セッション開始の同意が必要です。")
+                .setNegativeButton("キャンセル", null)
+                .setPositiveButton("登録する") { _, _ ->
+                    pending = null
+                    code.text = ""
+                    prepare.isEnabled = false
+                    finish.isEnabled = false
+                    remove.isEnabled = false
+                    status.text = "登録中…"
+                    Thread({
+                        val record = try { request.exchange() } catch (_: Exception) { null }
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            status.text = if (record != null && personalSettings.save(record))
+                                "$PERSONAL_LABEL 登録済み"
+                            else "登録を確認できません。自動再送はしません。中継側で端末を失効させてから再登録してください。"
+                            refresh()
+                        }
+                    }, "jarvis-personal-register").start()
+                }.show()
+        }
+        remove.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setMessage("端末の個人用設定を削除しますか？ 中継側の失効は管理者が別途行ってください。")
+                .setNegativeButton("キャンセル", null)
+                .setPositiveButton("削除") { _, _ ->
+                    pending = null
+                    status.text = if (personalSettings.clear()) "端末設定を削除しました。中継側でも失効してください。"
+                        else "削除に失敗しました。中継側で失効してください。"
+                    refresh()
+                }.show()
+        }
+        refresh()
+        panel.addView(status)
+        panel.addView(origin)
+        panel.addView(prepare)
+        panel.addView(code)
+        panel.addView(finish)
+        panel.addView(remove)
+    }
+
     override fun onResume() {
         super.onResume()
         updateMicStatus()
+        hostStatus.text = hostSettings.read()?.let { "ホスト試験：設定済み" }
+            ?: "ホスト試験：未設定、期限切れ、または無効"
+        voiceStatus.text = voiceSettings.read()?.let { "クラウド Gemini（有料試験）：設定済み" }
+            ?: "クラウド Gemini：未設定、期限切れ、または無効"
     }
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val voice = when (requestCode) {
+            importRequest -> false
+            voiceRequest -> true
+            else -> return
+        }
+        val settings = if (voice) voiceSettings else hostSettings
+        val status = if (voice) voiceStatus else hostStatus
+        val uri = data?.data ?: return
+        if (uri.scheme != "content") return
+        Thread({
+            val bundle = try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val bytes = ByteArray(1025)
+                    var size = 0
+                    while (size < bytes.size) {
+                        val count = input.read(bytes, size, bytes.size - size)
+                        if (count <= 0) break
+                        size += count
+                    }
+                    require(size <= 1024)
+                    String(bytes, 0, size, Charsets.UTF_8)
+                }
+            } catch (_: Exception) { null }
+            val config = bundle?.let { settings.parse(it) }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (config == null || bundle == null) {
+                    status.text = "無効または期限切れの設定です。変更しませんでした"
+                    return@runOnUiThread
+                }
+                AlertDialog.Builder(this)
+                    .setTitle(if (voice) "有料の実文字起こし・Google Gemini への送信先" else "試験用の音声送信先を確認")
+                    .setMessage("${config.endpoint}\n信頼する中継と一致する場合だけ保存してください。元のファイルは保存後に削除してください。")
+                    .setNegativeButton("キャンセル", null)
+                    .setPositiveButton("保存") { _, _ ->
+                        status.text = if (settings.save(bundle)) "${config.destination}：設定済み"
+                            else "設定を保存できませんでした。期限と端末の鍵を確認してください"
+                    }.show()
+            }
+        }, "jarvis-host-import").start()
+    }
+
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         if (code == 10) updateMicStatus()
@@ -76,4 +246,3 @@ class SetupActivity : Activity() {
             "マイク権限：許可済み" else "マイク権限：未許可（テスト入力は利用可能）"
     }
 }
-
