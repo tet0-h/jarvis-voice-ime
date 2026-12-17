@@ -1,0 +1,17 @@
+# 個人用 Gemini 3.5 Transcribe（0.9.1-cloud-gemini / 15）
+
+比較対象は [0.9.0 の Chirp 2](personal.md)。この更新は個人用の文字起こしだけを変更し、端末登録、URL、登録状態の保存形式、日次60発話、1セッション8発話、1発話8秒、音声コマンドを維持する。旧版アプリが新しい処理先へ誤送信しないように送信用モードを `personal-voice-vertex-v1` に分けた。登録用モードは不変。
+
+- Google Cloud の [Gemini 3.5 Transcribe](https://docs.cloud.google.com/gemini/platform/models/gemini/3-5-transcribe) の同期 GenerateContent を `global` で1回呼ぶ。認識処理は日本国内に限定されない。WAV のみを送信し、入力欄や下書きは送らない。既定の逐語モードを使い、日本語と「ジャービス」のヒントを指定する。自動再試行、旧プロバイダーへの切替、Developer API、API キーは使わない。
+- 認証は Cloud Run の実行 ID。新しい推論権限は [`aiplatform.endpoints.predict`](https://docs.cloud.google.com/gemini/platform/models/access-control) を含む最小カスタムロールを専用実行 ID に付ける案。権限・クラウド修正・トラフィック・公開範囲の変更は別途承認する。既存の Firestore を再初期化しない。
+- Google Cloud の利用料がかかる。JARVIS は音声・認識文を保存しないが、Google 側の取り扱いは [データ ガバナンス](https://docs.cloud.google.com/gemini/platform/models/data-governance) を参照。ゼロ保持や日本国内処理を保証しない。
+
+## 非公開で準備してから実機で比較する
+
+1. ローカルで `node --test gateway/*.test.mjs` と、Android 環境で `./gradlew --offline :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` を実施する。
+2. 既存プロジェクト・東京リージョン・サービス URL を維持し、`personal.Dockerfile` で作ったイメージのダイジェストを固定する。実行 ID と Firestore はそのまま。環境変数 `JARVIS_ENABLE_PERSONAL=vertex-gemini-3.5-transcribe-global` に置き換え、Cloud Run は非公開・トラフィックなしで準備する。旧リビジョンはそのまま残す。
+3. 前版と同一署名を確認した APK を AURA に上書き。登録が残ること、新しい同意表示になることを確認。クラウド側に到達しない限り実機試験は開始しない。AURA からのアクセス範囲・利用費用・試験時間を確認し、承認後に有効化する。
+4. Mac と USB を外し、普通の入力欄で同意して「Vue と TypeScript の話をします」「ジャービス、確定」を試す。最初は静かな場所、次に水音がある場所で発話の抜けと確定成功を確認。待ち時間は発話終了から下書き表示までを比較し、Cloud Shell の往復時間と混同しない。
+5. 一時アクセスを開けた場合は、試験後に非公開へ復帰し未認証 POST が拒否されることを確認。巻き戻し時もアプリの同意画面と中継の認識先をそろえる。
+
+実APIの事前試験：Cloud Shell から日本語合成音声「ジャービス、明日は晴れです。」を認識（HTTP 200、約1.1秒）。これは AURA や Cloud Run 経由の結果ではない。

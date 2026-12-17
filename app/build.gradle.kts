@@ -9,8 +9,8 @@ android {
         applicationId = "dev.jarvis.ime"
         minSdk = 28
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.4.0-guided-session"
+        versionCode = 19
+        versionName = "0.9.5-private-ui"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -19,4 +19,3 @@ android {
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies { testImplementation("junit:junit:4.13.2") }
-

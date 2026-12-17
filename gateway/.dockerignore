@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!wav.mjs
+!cloud/
+cloud/**
+!cloud/run.mjs
+!cloud/firestore.mjs

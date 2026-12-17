@@ -210,3 +210,16 @@ test('without the explicit session profile, the gateway defaults to one call', a
   assert.throws(()=>gateway({token,maxRequests:9}));
   assert.throws(()=>gateway({token,sessionMs:600_001}));
 });
+
+test('mock also expires during upload and enforces its own process budget', async()=>{
+  let reads = 0;
+  await run(gateway({token,mode:'mock',sessionMs:100,
+    now:()=> (++reads < 3 ? 0 : 100)}),async request=>{
+    assert.equal((await request()).status,410);
+    assert.equal((await request()).status,410);
+  });
+  await run(gateway({token,mode:'mock'}),async request=>{
+    assert.equal((await request()).status,200);
+    assert.equal((await request()).status,429);
+  });
+});

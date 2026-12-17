@@ -6,7 +6,7 @@ profile="${2:-single}"
 max_requests=1
 if [[ $# -gt 2 ]]; then echo 'Too many arguments.' >&2; exit 2; fi
 case "$mode:$profile" in
-    mock:single) ;;
+    mock:single) max_requests=8 ;;
     gemini:single|gemini:session)
         [ -n "${GEMINI_API_KEY:-}" ] || { echo 'Set GEMINI_API_KEY privately on your Mac first.' >&2; exit 1; }
         [ "${JARVIS_CONFIRM_GEMINI:-}" = YES ] || { echo 'Gemini mode requires JARVIS_CONFIRM_GEMINI=YES (real audio and a billable API call).' >&2; exit 1; }

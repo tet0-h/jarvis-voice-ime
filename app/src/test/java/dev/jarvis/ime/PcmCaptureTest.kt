@@ -21,6 +21,18 @@ class PcmCaptureTest {
         capture.clear()
         assertFalse(capture.hasSignal)
     }
+    @Test fun playbackUsesOnlyTheSameSamplesAsTheWav() {
+        val capture = PcmCapture(16000, 8)
+        capture.add(shortArrayOf(-1234, 0, 4321, 999), 3)
+        val playback = capture.playbackSamples()
+        val encoded = ByteBuffer.wrap(capture.wav()).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(3, playback.size)
+        assertArrayEquals(shortArrayOf(-1234, 0, 4321), playback)
+        assertArrayEquals(ShortArray(3) { encoded.getShort(44 + it * 2) }, playback)
+        capture.clear()
+        assertEquals(0, capture.playbackSamples().size)
+        assertArrayEquals(shortArrayOf(-1234, 0, 4321), playback)
+    }
     @Test fun captureStopsGrowingAtTheConfiguredLimit() {
         val capture = PcmCapture(16000, 1)
         capture.add(ShortArray(17000) { 5 }, 17000)
