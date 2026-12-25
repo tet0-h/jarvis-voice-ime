@@ -23,7 +23,10 @@ class SetupActivity : Activity() {
     private lateinit var voiceStatus: TextView
     private val voiceSettings by lazy { HostSettings(this, GatewayRoute.CLOUD_VOICE) }
     private val personalSettings by lazy { HostSettings(this, GatewayRoute.PERSONAL) }
+    private val uiPreferences by lazy { UiPreferences(this) }
     private var pending: PersonalEnrollment? = null
+    private var refreshPersonalUi: (() -> Unit)? = null
+    private var refreshSoundCueUi: (() -> Unit)? = null
     private val importRequest = 41
     private val voiceRequest = 42
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -57,6 +60,7 @@ class SetupActivity : Activity() {
         }
         micStatus = TextView(this)
         panel.addView(micStatus)
+        addSoundCueSettings(panel)
         fun addField(label: String, type: Int) {
             panel.addView(EditText(this).apply {
                 hint = label
@@ -96,12 +100,35 @@ class SetupActivity : Activity() {
         setContentView(ScrollView(this).apply { addView(panel) })
         panel.requestFocus()
     }
+    private fun addSoundCueSettings(panel: LinearLayout) {
+        val status = TextView(this).apply { isSaveEnabled = false }
+        val toggle = Button(this).apply { minHeight = dp(72); isAllCaps = false }
+        fun refresh() {
+            val enabled = uiPreferences.soundCueEnabled
+            status.text = if (enabled) {
+                "効果音：ON（話せる・確定・エラーを短い音で通知。録音開始前に鳴らして回り込みを防ぎます）"
+            } else {
+                "効果音：OFF（標準。必要な場合だけ ON にしてください）"
+            }
+            toggle.text = if (enabled) "効果音を OFF にする" else "効果音を ON にする（話せる・確定・エラー）"
+        }
+        toggle.setOnClickListener {
+            uiPreferences.soundCueEnabled = !uiPreferences.soundCueEnabled
+            refresh()
+        }
+        refreshSoundCueUi = ::refresh
+        refresh()
+        panel.addView(status)
+        panel.addView(toggle)
+    }
     private fun addPersonalSettings(panel: LinearLayout) {
         val status = TextView(this).apply {
             text = personalSettings.read()?.let { "$PERSONAL_LABEL 登録済み" }
                 ?: "$PERSONAL_LABEL は未登録です。初回だけ専用の HTTPS 中継 URL を入力してください。"
             isSaveEnabled = false
         }
+        val quickStartStatus = TextView(this).apply { isSaveEnabled = false }
+        val quickStartToggle = Button(this).apply { minHeight = dp(72); isAllCaps = false }
         val origin = EditText(this).apply {
             hint = "https://…run.app"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -116,12 +143,48 @@ class SetupActivity : Activity() {
         val finish = Button(this).apply { text = "管理者の承認後に登録"; minHeight = dp(72); isEnabled = false }
         val remove = Button(this).apply { text = "個人用の登録をこの端末から削除"; minHeight = dp(72) }
         fun refresh() {
-            val registered = personalSettings.read() != null
+            val config = personalSettings.read()
+            val registered = config != null
+            val quickApproved = uiPreferences.isPersonalQuickStartApproved(config)
             origin.isEnabled = !registered && pending == null
             prepare.isEnabled = !registered
             finish.isEnabled = pending != null
             remove.isEnabled = true
             code.text = pending?.publicCode.orEmpty()
+            quickStartToggle.isEnabled = registered
+            quickStartStatus.text = when {
+                !registered -> "1タップ開始：端末登録後に設定できます（標準は毎回同意）"
+                quickApproved -> "1タップ開始：ON（登録済みの個人用のみ1回押しで開始。登録や接続先が変わると自動解除）"
+                else -> "1タップ開始：OFF（毎回「同意して開始」の2回押し）"
+            }
+            quickStartToggle.text = when {
+                !registered -> "1タップ開始（端末登録後に設定可能）"
+                quickApproved -> "1タップ開始を OFF に戻す"
+                else -> "1タップ開始を ON にする（個人用のみ）"
+            }
+        }
+        quickStartToggle.setOnClickListener {
+            val config = personalSettings.read()
+            if (config == null) {
+                refresh()
+                return@setOnClickListener
+            }
+            if (uiPreferences.isPersonalQuickStartApproved(config)) {
+                uiPreferences.clearPersonalQuickStart()
+                refresh()
+                return@setOnClickListener
+            }
+            AlertDialog.Builder(this)
+                .setTitle("1タップ開始を有効にしますか？")
+                .setMessage("${config.personalConsent()}\n\n有効にすると、次回から「音声入力を開始」の1回押しで録音と自動送信が始まります。登録削除や送信先・方式の変更で自動的に解除されます。")
+                .setNegativeButton("キャンセル", null)
+                .setPositiveButton("同意して有効にする") { _, _ ->
+                    val latest = personalSettings.read()
+                    if (latest != null && latest.matches(config)) {
+                        uiPreferences.approvePersonalQuickStart(latest)
+                    }
+                    refresh()
+                }.show()
         }
         prepare.setOnClickListener {
             val url = origin.text.toString().trim()
@@ -156,9 +219,12 @@ class SetupActivity : Activity() {
                         val record = try { request.exchange() } catch (_: Exception) { null }
                         runOnUiThread {
                             if (isFinishing || isDestroyed) return@runOnUiThread
-                            status.text = if (record != null && personalSettings.save(record))
-                                "$PERSONAL_LABEL 登録済み"
-                            else "登録を確認できません。自動再送はしません。中継側で端末を失効させてから再登録してください。"
+                            if (record != null && personalSettings.save(record)) {
+                                uiPreferences.clearPersonalQuickStart()
+                                status.text = "$PERSONAL_LABEL 登録済み"
+                            } else {
+                                status.text = "登録を確認できません。自動再送はしません。中継側で端末を失効させてから再登録してください。"
+                            }
                             refresh()
                         }
                     }, "jarvis-personal-register").start()
@@ -170,13 +236,17 @@ class SetupActivity : Activity() {
                 .setNegativeButton("キャンセル", null)
                 .setPositiveButton("削除") { _, _ ->
                     pending = null
+                    uiPreferences.clearPersonalQuickStart()
                     status.text = if (personalSettings.clear()) "端末設定を削除しました。中継側でも失効してください。"
                         else "削除に失敗しました。中継側で失効してください。"
                     refresh()
                 }.show()
         }
+        refreshPersonalUi = ::refresh
         refresh()
         panel.addView(status)
+        panel.addView(quickStartStatus)
+        panel.addView(quickStartToggle)
         panel.addView(origin)
         panel.addView(prepare)
         panel.addView(code)
@@ -187,6 +257,8 @@ class SetupActivity : Activity() {
     override fun onResume() {
         super.onResume()
         updateMicStatus()
+        refreshSoundCueUi?.invoke()
+        refreshPersonalUi?.invoke()
         hostStatus.text = hostSettings.read()?.let { "ホスト試験：設定済み" }
             ?: "ホスト試験：未設定、期限切れ、または無効"
         voiceStatus.text = voiceSettings.read()?.let { "クラウド Gemini（有料試験）：設定済み" }

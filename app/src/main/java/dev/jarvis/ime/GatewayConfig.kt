@@ -2,6 +2,7 @@ package dev.jarvis.ime
 
 import java.io.File
 import java.net.URI
+import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 
@@ -51,6 +52,14 @@ internal class GatewayConfig private constructor(
     fun matches(other: GatewayConfig?): Boolean =
         other != null && route == other.route && live == other.live && endpoint == other.endpoint &&
             token == other.token && expiresAt == other.expiresAt && certificate == other.certificate
+
+    fun quickStartFingerprint(): String? {
+        if (route != GatewayRoute.PERSONAL) return null
+        val payload = listOf("jarvis-quick-start-v1", route.name, mode, endpoint, token).joinToString("\n")
+        return MessageDigest.getInstance("SHA-256")
+            .digest(payload.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
 
     companion object {
         private val hostName = Regex("""(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}""")

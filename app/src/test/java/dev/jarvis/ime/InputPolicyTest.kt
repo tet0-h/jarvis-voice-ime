@@ -32,4 +32,25 @@ class InputPolicyTest {
         assertFalse(InputPolicy.canInsert(5, 0))
         assertFalse(InputPolicy.canInsert(-1, -1))
     }
+
+    @Test fun editorTargetKeepsDraftOnlyForSameSafeRestartingField() {
+        val fieldA = EditorTarget("dev.jarvis.ime", 101, "prompt", text, 0, "通常欄 A")
+        val sameFieldA = EditorTarget("dev.jarvis.ime", 101, "prompt", text, 0, "通常欄 A")
+        val fieldB = EditorTarget("dev.jarvis.ime", 101, "prompt", text, 0, "通常欄 B")
+        val otherApp = fieldA.copy(packageName = "com.example.chat")
+        val otherId = fieldA.copy(fieldId = 102)
+        val password = fieldA.copy(inputType = text or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val noLearn = fieldA.copy(imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
+
+        assertTrue(fieldA.sameRestartTarget(sameFieldA, restarting = true))
+        assertFalse(fieldA.sameRestartTarget(sameFieldA, restarting = false))
+        assertFalse(fieldA.sameRestartTarget(fieldB, restarting = true))
+        assertFalse(fieldA.sameRestartTarget(otherApp, restarting = true))
+        assertFalse(fieldA.sameRestartTarget(otherId, restarting = true))
+        assertFalse(fieldA.sameRestartTarget(password, restarting = true))
+        assertFalse(password.sameRestartTarget(password, restarting = true))
+        assertFalse(fieldA.sameRestartTarget(noLearn, restarting = true))
+        assertFalse(fieldA.sameRestartTarget(null, restarting = true))
+    }
 }
+

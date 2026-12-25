@@ -36,3 +36,28 @@ internal fun draftPreviewAnchor(before: String, after: String): Int {
         offset - 1
     } else offset
 }
+
+/** Allow one-tap draft actions while idle, waiting, or recording, but not during an active upload. */
+internal data class DraftButtonState(
+    val canUndo: Boolean,
+    val canDiscard: Boolean,
+    val canCommit: Boolean,
+) {
+    companion object {
+        fun from(
+            active: Boolean,
+            diagnosticOpen: Boolean,
+            transcribing: Boolean,
+            hasDraft: Boolean,
+            hasUndo: Boolean,
+        ): DraftButtonState {
+            val operable = active && !diagnosticOpen && !transcribing
+            return DraftButtonState(
+                canUndo = operable && hasUndo,
+                canDiscard = operable && hasDraft,
+                canCommit = operable && hasDraft,
+            )
+        }
+    }
+}
+

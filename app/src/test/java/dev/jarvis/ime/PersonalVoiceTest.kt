@@ -89,4 +89,33 @@ class PersonalVoiceTest {
         assertFalse(draft.confirm { input.add(it) })
         assertEquals(listOf("明日は晴れ"),input)
     }
+
+    @Test fun quickStartRequiresMatchingPersonalFingerprintAndResetsOnAnyChange() {
+        val personal = requireNotNull(GatewayConfig.personal(record))
+        val rotatedToken = requireNotNull(GatewayConfig.personal(record.replace(token, "c".repeat(64))))
+        val otherOrigin = requireNotNull(GatewayConfig.personal(record.replace(origin, "https://other-voice.run.app")))
+        val cloudTrial = requireNotNull(
+            GatewayConfig.cloudVoice("JARVIS-CLOUD-VOICE-1\n$origin/v1/voice\n$token\n${now + 60_000}", now)
+        )
+        val hostTrial = requireNotNull(
+            GatewayConfig.hostTest("JARVIS-HOST-TEST-1\nhttps://127.0.0.1:8787/v1/transcribe\n$token\n${now + 60_000}", now)
+        )
+
+        val fp = requireNotNull(personal.quickStartFingerprint())
+        assertTrue(fp.matches(Regex("[0-9a-f]{64}")))
+        assertFalse(fp.contains(token))
+        assertFalse(fp.contains(origin))
+
+        assertFalse(PersonalQuickStartPolicy.isApproved(personal, null))
+        assertFalse(PersonalQuickStartPolicy.isApproved(personal, ""))
+        assertTrue(PersonalQuickStartPolicy.isApproved(personal, fp))
+        assertFalse(PersonalQuickStartPolicy.isApproved(rotatedToken, fp))
+        assertFalse(PersonalQuickStartPolicy.isApproved(otherOrigin, fp))
+        assertFalse(PersonalQuickStartPolicy.isApproved(null, fp))
+        assertNull(cloudTrial.quickStartFingerprint())
+        assertNull(hostTrial.quickStartFingerprint())
+        assertFalse(PersonalQuickStartPolicy.isApproved(cloudTrial, fp))
+        assertFalse(PersonalQuickStartPolicy.isApproved(hostTrial, fp))
+    }
 }
+

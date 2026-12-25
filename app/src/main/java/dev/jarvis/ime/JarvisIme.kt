@@ -34,6 +34,13 @@ class JarvisIme : InputMethodService() {
     private val personalSettings by lazy { HostSettings(this, GatewayRoute.PERSONAL) }
     private val voiceSettings by lazy { HostSettings(this, GatewayRoute.CLOUD_VOICE) }
     private val hostSettings by lazy { HostSettings(this) }
+    private val uiPreferences by lazy { UiPreferences(this) }
+    private val cuePlayer = SoundCuePlayer()
+    private var pendingMicStart: Runnable? = null
+    private fun playCue(cue: SoundCue): Long {
+        if (!uiPreferences.soundCueEnabled) return 0L
+        return if (cuePlayer.play(cue)) cue.micDelayMs else 0L
+    }
     private fun readConfig(route: GatewayRoute) = when (route) {
         GatewayRoute.PERSONAL -> personalSettings.read()
         GatewayRoute.CLOUD_VOICE -> voiceSettings.read()
@@ -100,7 +107,7 @@ class JarvisIme : InputMethodService() {
             }
             val n = try { source.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING) }
                 catch (_: RuntimeException) { -1 }
-            if (n < 0) { stopCapture(); render("録音エラー：下書きは保持しました"); return }
+            if (n < 0) { stopCapture(); playCue(SoundCue.ERROR); render("録音エラー：下書きは保持しました"); return }
             val detector = gate
             if (detector == null) {
                 buffer.add(samples, n)
@@ -150,6 +157,7 @@ class JarvisIme : InputMethodService() {
             handler.postDelayed(this, 40)
         }
     }
+    private var editorTarget: EditorTarget? = null
     private var safe = false
     private var visible = false
     private var selStart = -1
@@ -179,6 +187,7 @@ class JarvisIme : InputMethodService() {
     private var replaceApproval: SelectionApproval? = null
     private val captureTimeout = Runnable {
         stopCapture()
+        playCue(SoundCue.ERROR)
         render("文字起こし処理が時間切れ：下書きは保持しました")
     }
     private data class Widgets(
@@ -236,7 +245,7 @@ class JarvisIme : InputMethodService() {
         val demo = btn("デモ入力") { addDemo() }
         val pause = btn("録音を終了") { pauseVoice() }
         val send = btn("USB中継へ送信") { sendWav() }
-        val undo = btn("ひとつ戻す") { clearCommandWait(); confirmDrop = false; if (canUse && draft.undoLast()) render("直前の変更を取り消しました") }
+        val undo = btn("ひとつ戻す") { undoDraft() }
         val discard = btn("下書きを破棄") { discardDraft() }
         val commit = btn("入力欄に確定") { commitDraft() }
         val guidedButton = btn("USB 音声セッション") { startGuided(GatewayRoute.USB) }
@@ -322,15 +331,33 @@ class JarvisIme : InputMethodService() {
 
     override fun onEvaluateFullscreenMode() = false
     override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
-        clearSession()
-        updateEditor(info)
+        val next = EditorTarget.from(info)
+        if (editorTarget?.sameRestartTarget(next, restarting) == true) {
+            stopCapture()
+            confirmDrop = false
+            replaceApproval = null
+            updateEditor(info, next)
+            render(if (draft.text.isNotEmpty()) "下書きを保持しました" else "マイク OFF")
+        } else {
+            clearSession()
+            updateEditor(info, next)
+        }
         super.onStartInput(info, restarting)
     }
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        updateEditor(info)
+        val next = EditorTarget.from(info)
+        val sameRestart = editorTarget?.sameRestartTarget(next, restarting) == true
+        if (sameRestart) {
+            stopCapture()
+            confirmDrop = false
+            replaceApproval = null
+        } else if (editorTarget != next || next?.allowed != true) {
+            clearSession()
+        }
+        updateEditor(info, next)
         visible = true
-        render("マイク OFF")
+        render(if (sameRestart && draft.text.isNotEmpty()) "下書きを保持しました" else "マイク OFF")
     }
     override fun onFinishInputView(finishingInput: Boolean) {
         clearSession()
@@ -338,7 +365,7 @@ class JarvisIme : InputMethodService() {
     }
     override fun onFinishInput() { clearSession(); super.onFinishInput() }
     override fun onWindowHidden() { clearSession(); super.onWindowHidden() }
-    override fun onDestroy() { clearSession(); worker.shutdown(); super.onDestroy() }
+    override fun onDestroy() { clearSession(); cuePlayer.release(); worker.shutdown(); super.onDestroy() }
     override fun onUpdateSelection(
         oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
         candidatesStart: Int, candidatesEnd: Int
@@ -355,14 +382,22 @@ class JarvisIme : InputMethodService() {
             render("カーソルが移動したため録音・再生を停止しました")
         } else render()
     }
-    private fun updateEditor(info: EditorInfo?) {
-        safe = info?.let { InputPolicy.allows(it.inputType, it.imeOptions) } ?: false
-        selStart = info?.initialSelStart ?: -1
-        selEnd = info?.initialSelEnd ?: -1
+    private fun updateEditor(info: EditorInfo?, target: EditorTarget? = EditorTarget.from(info)) {
+        editorTarget = target
+        safe = target?.allowed == true
+        val nextStart = info?.initialSelStart ?: -1
+        val nextEnd = info?.initialSelEnd ?: -1
+        if (selStart != nextStart || selEnd != nextEnd) {
+            replaceApproval = null
+            cursorRevision++
+        }
+        selStart = nextStart
+        selEnd = nextEnd
     }
     private fun clearSession() {
         testToolsExpanded = false
         endpointDetails = ""
+        editorTarget = null
         visible = false
         safe = false
         confirmDrop = false
@@ -383,21 +418,33 @@ class JarvisIme : InputMethodService() {
         draft.finish(token, phrases[fakeIndex++ % phrases.size])
         render("デモ文を追加（マイクは使いません）")
     }
+    private fun undoDraft() {
+        if (!canUse || diagnosticOpen || finishingVoice || !draft.canUndo) return
+        if (draft.activeToken != null) stopCapture()
+        clearCommandWait()
+        confirmDrop = false
+        replaceApproval = null
+        if (draft.undoLast()) render("直前の変更を取り消しました")
+    }
     private fun discardDraft() {
+        if (!canUse || diagnosticOpen || finishingVoice || draft.text.isEmpty()) return
+        val stopped = draft.activeToken != null
+        if (stopped) stopCapture()
         clearCommandWait()
         replaceApproval = null
-        if (!canUse || draft.activeToken != null || draft.text.isEmpty()) return
         if (confirmDrop) {
             confirmDrop = false
             draft.reset()
             render("下書きを破棄しました")
         } else {
             confirmDrop = true
-            render("もう一度押すと破棄します")
+            render(if (stopped) "音声入力を停止しました。もう一度押すと破棄します" else "もう一度押すと破棄します")
         }
     }
     private fun commitDraft(fromVoice: Boolean = false) {
-        if (!canUse || draft.activeToken != null) return
+        if (!canUse || diagnosticOpen || (!fromVoice && finishingVoice)) return
+        if (!fromVoice && draft.activeToken != null) stopCapture()
+        if (draft.activeToken != null) return
         clearCommandWait()
         confirmDrop = false
         if (draft.text.isEmpty()) {
@@ -407,10 +454,12 @@ class JarvisIme : InputMethodService() {
         }
         if (fromVoice && !cursor().canConfirm(cursorAtRecording)) {
             replaceApproval = null
+            if (guided == null) playCue(SoundCue.ERROR)
             render("音声では確定できません。カーソルと選択範囲を確認してください")
             return
         }
         if (selStart < 0 || selEnd < 0) {
+            if (!fromVoice || guided == null) playCue(SoundCue.ERROR)
             render("入力欄にカーソルを置いてください")
             return
         }
@@ -428,6 +477,7 @@ class JarvisIme : InputMethodService() {
         val ok = draft.confirm { text ->
             try { connection.commitText(text, 1) } catch (_: RuntimeException) { false }
         }
+        playCue(if (ok) SoundCue.COMMITTED else SoundCue.ERROR)
         render(if (ok) "入力欄に反映しました（未送信）" else "入力に失敗：下書きは保持しました")
     }
 
@@ -448,12 +498,14 @@ class JarvisIme : InputMethodService() {
         if (!canUse || draft.activeToken != null) return
         if (!microphoneAllowed()) {
             clearConsent()
+            playCue(SoundCue.ERROR)
             render("JARVISアプリでマイクを許可してください")
             return
         }
         val config = readConfig(route)
         if (config == null || (route == GatewayRoute.USB && !config.live)) {
             clearConsent()
+            playCue(SoundCue.ERROR)
             render(when (route) {
                 GatewayRoute.WIFI_MOCK -> "Wi-Fi モックが未設定・無効・期限切れです。中継設定を確認してください"
                 GatewayRoute.PERSONAL -> "$PERSONAL_LABEL が未登録または無効です。JARVISアプリで登録してください"
@@ -463,7 +515,8 @@ class JarvisIme : InputMethodService() {
             })
             return
         }
-        if (!consent.confirm(config, now())) {
+        val quickStart = route == GatewayRoute.PERSONAL && uiPreferences.isPersonalQuickStartApproved(config)
+        if (!quickStart && !consent.confirm(config, now())) {
             handler.removeCallbacks(consentTimeout)
             handler.postDelayed(consentTimeout, SessionConsent.WINDOW_MS)
             render(when (route) {
@@ -485,7 +538,11 @@ class JarvisIme : InputMethodService() {
     }
 
     @android.annotation.SuppressLint("MissingPermission")
-    private fun startVoice(inSession: Boolean = false, diagnostics: DiagnosticMode? = null) {
+    private fun startVoice(
+        inSession: Boolean = false,
+        diagnostics: DiagnosticMode? = null,
+        leadCue: SoundCue = SoundCue.READY,
+    ) {
         if (!canUse || draft.activeToken != null || diagnosticOpen != (diagnostics != null)) return
         if (diagnostics != null) {
             releasePlayback()
@@ -496,6 +553,7 @@ class JarvisIme : InputMethodService() {
         confirmDrop = false
         if (!microphoneAllowed()) {
             stopCapture()
+            playCue(SoundCue.ERROR)
             render("JARVISアプリでマイクを許可してください")
             return
         }
@@ -506,7 +564,32 @@ class JarvisIme : InputMethodService() {
         }
         val token = draft.start(forVoice = true) ?: return
         cursorAtRecording = cursor()
-        if (personalSession) render() // Preparing; recorder is published only after startRecording succeeds.
+        if (inSession && diagnostics == null) {
+            if (personalSession) render() // Preparing; recorder is published only after startRecording succeeds.
+            val delayMs = playCue(leadCue)
+            if (delayMs > 0L) {
+                val launch = Runnable {
+                    pendingMicStart = null
+                    cuePlayer.release()
+                    if (!canUse || !microphoneAllowed() || draft.activeToken != token ||
+                        guided?.canSend(now()) != true || sessionConfig?.let { current(it) } != true) {
+                        stopCapture()
+                        render("音声セッションを停止しました（下書きは保持）")
+                        return@Runnable
+                    }
+                    openRecorder(token, inSession = true, diagnostics = null)
+                }
+                pendingMicStart = launch
+                handler.postDelayed(launch, delayMs)
+                return
+            }
+        }
+        openRecorder(token, inSession, diagnostics)
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun openRecorder(token: Long, inSession: Boolean, diagnostics: DiagnosticMode?) {
+        if (personalSession) render()
         for (rate in intArrayOf(16000, 48000, 44100)) {
             val channel = AudioFormat.CHANNEL_IN_MONO
             val format = AudioFormat.ENCODING_PCM_16BIT
@@ -542,6 +625,7 @@ class JarvisIme : InputMethodService() {
             return
         }
         stopCapture()
+        playCue(SoundCue.ERROR)
         render("録音を開始できませんでした")
     }
 
@@ -718,6 +802,7 @@ class JarvisIme : InputMethodService() {
                 val text = response.getOrNull()
                 if (text.isNullOrBlank()) {
                     stopCapture()
+                    playCue(SoundCue.ERROR)
                     val errorCode = response.exceptionOrNull()?.message
                         ?.takeIf { it.matches(Regex("Gateway HTTP [0-9]{3}")) }
                     if (config.route == GatewayRoute.PERSONAL) {
@@ -730,35 +815,46 @@ class JarvisIme : InputMethodService() {
                         render("$reason。下書きを保持し、セッションを停止しました")
                     } else render(if (errorCode != null) "中継エラー：$errorCode" else "結果なし、または中継に接続できません")
                 } else {
-                    if (config.live) handleSpeechFinal(token, text)
-                    else {
+                    val speechResult = if (config.live) handleSpeechFinal(token, text) else {
                         clearCommandWait()
                         val added = draft.finish(token, text)
                         render(if (added) "${config.destination}から模擬応答が届きました（実文字起こしなし）"
                             else "下書きの上限に達しました")
+                        if (added) VoiceResult.APPENDED else VoiceResult.NO_TEXT
                     }
+                    val speechError = (speechResult == VoiceResult.CONFIRM && guided === session) ||
+                        speechResult in setOf(
+                            VoiceResult.NO_TEXT, VoiceResult.UNKNOWN, VoiceResult.NO_UNDO,
+                            VoiceResult.NOT_FOUND, VoiceResult.AMBIGUOUS, VoiceResult.TOO_LONG,
+                        )
                     cursorAtRecording = null
                     if (session != null && guided === session) {
                         val outcome = message
                         if (session.canSend(now())) {
                             guidedFeedback = outcome
-                            startVoice(inSession = true)
+                            startVoice(
+                                inSession = true,
+                                leadCue = if (speechError) SoundCue.ERROR else SoundCue.READY,
+                            )
                             if (guided === session && !personalSession) {
                                 render("$outcome\n次の発話を待っています（${destination}へ自動送信）")
                             }
                         } else {
                             stopCapture()
+                            if (speechError) playCue(SoundCue.ERROR)
                             render("$outcome。音声セッション終了：上限に達しました")
                         }
+                    } else if (speechError) {
+                        playCue(SoundCue.ERROR)
                     }
                 }
             }
         }
     }
 
-    private fun handleSpeechFinal(token: Long, text: String) {
+    private fun handleSpeechFinal(token: Long, text: String): VoiceResult {
         val result = draft.finishSpeech(token, text, SystemClock.elapsedRealtime())
-        if (result == VoiceResult.STALE) return
+        if (result == VoiceResult.STALE) return result
         handler.removeCallbacks(commandWaitTimeout)
         replaceApproval = null
         when (result) {
@@ -779,6 +875,7 @@ class JarvisIme : InputMethodService() {
             VoiceResult.TOO_LONG -> render("置き換えると文字数の上限を超えます。下書きは保持しました")
             VoiceResult.STALE -> Unit
         }
+        return result
     }
 
     private fun clearCommandWait() {
@@ -787,6 +884,8 @@ class JarvisIme : InputMethodService() {
     }
 
     private fun releaseRecorder() {
+        pendingMicStart?.let { handler.removeCallbacks(it) }
+        pendingMicStart = null
         handler.removeCallbacks(collect)
         gate?.clearPreRoll()
         gate = null
@@ -804,6 +903,7 @@ class JarvisIme : InputMethodService() {
         diagnosticOpen = false
         handler.removeCallbacks(expireDiagnostic)
         releasePlayback()
+        cuePlayer.release()
         diagnosticClips.values.forEach { it.samples.fill(0) }
         diagnosticClips.clear()
         clearConsent()
@@ -902,10 +1002,17 @@ class JarvisIme : InputMethodService() {
             sessionButton(cloudVoice, GatewayRoute.CLOUD_VOICE, "クラウド Gemini（有料試験）")
             send.isEnabled = active && pendingWav != null && !finishingVoice
             send.text = if (pendingWav != null && pendingConfig?.live == true) "Geminiへ送信" else "Macへ送信"
-            undo.isEnabled = active && idle && !diagnosticOpen && draft.text.isNotEmpty()
-            discard.isEnabled = undo.isEnabled
+            val draftButtons = DraftButtonState.from(
+                active = active,
+                diagnosticOpen = diagnosticOpen,
+                transcribing = finishingVoice,
+                hasDraft = draft.text.isNotEmpty(),
+                hasUndo = draft.canUndo,
+            )
+            undo.isEnabled = draftButtons.canUndo
+            discard.isEnabled = draftButtons.canDiscard
             discard.text = if (confirmDrop) "破棄する" else "下書きを破棄"
-            commit.isEnabled = active && idle && !diagnosticOpen && draft.text.isNotEmpty()
+            commit.isEnabled = draftButtons.canCommit
             commit.text = if (replaceApproval == SelectionApproval(selStart, selEnd, draft.revision))
                 "選択範囲を置換" else "入力欄に確定"
         }

@@ -49,4 +49,47 @@ class VoiceUiTest {
         assertEquals(VoiceResult.STALE, draft.finishSpeech(late, "ジャービス、確定", 1))
         assertEquals("青いお皿", draft.text)
     }
+
+    @Test fun draftButtonsAllowOneTapActionsWhileListeningButNotWhileUploading() {
+        val waitingOrRecording = DraftButtonState.from(
+            active = true, diagnosticOpen = false, transcribing = false, hasDraft = true, hasUndo = true
+        )
+        assertEquals(DraftButtonState(canUndo = true, canDiscard = true, canCommit = true), waitingOrRecording)
+
+        val uploading = DraftButtonState.from(
+            active = true, diagnosticOpen = false, transcribing = true, hasDraft = true, hasUndo = true
+        )
+        assertEquals(DraftButtonState(canUndo = false, canDiscard = false, canCommit = false), uploading)
+
+        val blocked = DraftButtonState.from(
+            active = false, diagnosticOpen = false, transcribing = false, hasDraft = true, hasUndo = true
+        )
+        assertEquals(DraftButtonState(canUndo = false, canDiscard = false, canCommit = false), blocked)
+
+        val diagnostic = DraftButtonState.from(
+            active = true, diagnosticOpen = true, transcribing = false, hasDraft = true, hasUndo = true
+        )
+        assertEquals(DraftButtonState(canUndo = false, canDiscard = false, canCommit = false), diagnostic)
+
+        val emptyDraft = DraftButtonState.from(
+            active = true, diagnosticOpen = false, transcribing = false, hasDraft = false, hasUndo = false
+        )
+        assertEquals(DraftButtonState(canUndo = false, canDiscard = false, canCommit = false), emptyDraft)
+    }
+
+    @Test fun draftSessionCanUndoAndCommitImmediatelyAfterStoppingCapture() {
+        val draft = DraftSession()
+        val first = requireNotNull(draft.start(forVoice = true))
+        assertEquals(VoiceResult.APPENDED, draft.finishSpeech(first, "明日の予定", 0))
+        assertEquals(true, draft.canUndo)
+
+        // Simulate active listening session when user taps 1-tap commit after cancelling capture.
+        requireNotNull(draft.start(forVoice = true))
+        draft.cancelCapture()
+        val committed = mutableListOf<String>()
+        assertEquals(true, draft.confirm { committed.add(it) })
+        assertEquals(listOf("明日の予定"), committed)
+        assertEquals(false, draft.canUndo)
+    }
 }
+

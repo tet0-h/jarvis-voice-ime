@@ -17,6 +17,7 @@ internal class DraftSession {
         private set
     var revision = 0L
         private set
+    val canUndo: Boolean get() = undo.isNotEmpty()
     private var nextToken = 0L
 
     fun start(forVoice: Boolean = false): Long? {
