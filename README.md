@@ -123,3 +123,7 @@ IME の試験ツールにある手動録音から短いダミー発話を送信�
 - [録音境界の診断](docs/recording-diagnostics.md)
 - [日常利用の UX 改善](docs/daily-ux.md)
 - [設計上の判断](docs/decisions.md)
+
+## ライセンス
+
+JARVIS のオリジナルコードとドキュメントは [MIT License](LICENSE) で提供します。同梱の Gradle Wrapper などの第三者コンポーネントには、それぞれのライセンスが適用されます。[Third-party notices](THIRD_PARTY_NOTICES.md) を参照してください。
