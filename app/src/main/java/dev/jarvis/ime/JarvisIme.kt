@@ -898,12 +898,15 @@ class JarvisIme : InputMethodService() {
             config.live -> "Geminiで文字起こし中"
             else -> "${config.destination}から模擬応答を待っています"
         })
+        val vocabularyHeader = if (config.route == GatewayRoute.PERSONAL) {
+            UserDictionaryCodec.encodeVocabularyHeader(cachedDictionary)
+        } else null
         handler.postDelayed(captureTimeout, 22_000)
         worker.execute {
             val response = try {
                 sending.check()
                 check(current(config) && microphoneAllowed())
-                Result.success(HttpsTranscriber(config).transcribe(wav, sending))
+                Result.success(HttpsTranscriber(config).transcribe(wav, sending, vocabularyHeader))
             } catch (error: Exception) {
                 Result.failure(error)
             } finally {

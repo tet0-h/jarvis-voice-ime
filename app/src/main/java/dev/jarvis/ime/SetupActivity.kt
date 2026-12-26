@@ -168,7 +168,7 @@ class SetupActivity : Activity() {
         fun refresh(feedback: String? = null) {
             val entries = userDictionary.entries()
             status.text = buildString {
-                append("ユーザー辞書（${entries.size}/${DictionaryEntry.MAX_ENTRIES}件）：登録した語が下書きに出ると候補ボタンや「ジャービス、候補1」で置換できます（自動置換しません）")
+                append("ユーザー辞書（${entries.size}/${DictionaryEntry.MAX_ENTRIES}件）：登録した語が下書きに出ると候補ボタンや「ジャービス、候補1」で置換できます（自動置換しません）。個人用音声送信時は変換後の表記のみを認識ヒントとして送信します（中継には保存しません）")
                 if (!feedback.isNullOrEmpty()) append("\n").append(feedback)
             }
             listPanel.removeAllViews()

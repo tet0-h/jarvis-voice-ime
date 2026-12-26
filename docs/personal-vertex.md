@@ -22,3 +22,10 @@
 - 上流準備（`prepare`）を枠確保トランザクション（`db.transaction`）の直前に移動し、認識直前の冗長な Firestore 読み取りを 1 往復削減した。認識後の失効・停止・期限チェック（fail-closed）と枠消費の原子性はそのまま維持する。
 - Cloud Run 側の `200/204` 応答と Android 側（`platformTls` のホスト経路のみ）で HTTPS Keep-Alive を許可し、同一セッション内の再ハンドシェイクを減らした（エラー応答とローカル自己署名経路は `Connection: close` を維持）。
 
+## ユーザー辞書の `customVocabulary` 中継（ローカル検証済み・デプロイ前）
+
+- Android 端末に手動登録したユーザー辞書の変換後表記（最大 49 語）を、個人用音声送信（`POST /v1/personal/voice`）時のみ任意の `X-Jarvis-Vocabulary` ヘッダ（base64url エンコードの UTF-8 JSON 配列・4096 バイト以内）で中継へ渡す。
+- 中継は枠消費トランザクションの前にヘッダを厳格検証し、不正・重複・超過ヘッダは枠を消費せず `400` で拒否する。妥当な語彙は先頭に固定の `'ジャービス'` を残したまま重複除去・最大 50 語にまとめて Gemini 3.5 Transcribe の `customVocabulary` へ渡す。
+- ヘッダ省略時（旧 APK 等）は従来どおり `['ジャービス']` のみで動作する。語彙は中継のログや Firestore には一切保存・記録しない。
+
+

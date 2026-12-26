@@ -131,4 +131,33 @@ class UserDictionaryTest {
         assertEquals(VoiceResult.TOO_LONG, full.applyCandidate(fullGroup, 1))
         assertEquals(4000, full.text.length)
     }
+
+    @Test fun vocabularyHeaderEncodesUniqueReplacementsWithinTermAndByteLimits() {
+        assertNull(UserDictionaryCodec.encodeVocabularyHeader(emptyList()))
+        assertNull(UserDictionaryCodec.encodeVocabularyHeader(listOf(DictionaryEntry("じゃーびす", "ジャービス"))))
+
+        val entries = listOf(
+            DictionaryEntry("バイト", "Vite"),
+            DictionaryEntry("びーと", "Vite"),
+            DictionaryEntry("じゃーびす", "ジャービス"),
+            DictionaryEntry("いんよう", "Quote\"Back\\Slash"),
+            DictionaryEntry("タイプスクリプト", "TypeScript"),
+        )
+        assertEquals(listOf("Vite", "Quote\"Back\\Slash", "TypeScript"), UserDictionaryCodec.vocabularyTerms(entries))
+
+        val header = requireNotNull(UserDictionaryCodec.encodeVocabularyHeader(entries))
+        assertTrue(header.matches(Regex("^[A-Za-z0-9_-]+$")))
+        assertTrue(header.length <= UserDictionaryCodec.MAX_VOCABULARY_HEADER_BYTES)
+        val decoded = String(java.util.Base64.getUrlDecoder().decode(header), Charsets.UTF_8)
+        assertEquals("""["Vite","Quote\"Back\\Slash","TypeScript"]""", decoded)
+
+        // Caps at 49 terms (leaving slot 0 for fixed ジャービス) and <= 4096 bytes even with long UTF-8 terms.
+        val many = (1..64).map { DictionaryEntry("よみ$it", "用語$it" + "漢".repeat(30)) }
+        assertEquals(UserDictionaryCodec.MAX_VOCABULARY_TERMS, UserDictionaryCodec.vocabularyTerms(many).size)
+        val boundedHeader = requireNotNull(UserDictionaryCodec.encodeVocabularyHeader(many))
+        assertTrue(boundedHeader.length <= UserDictionaryCodec.MAX_VOCABULARY_HEADER_BYTES)
+        val boundedDecoded = String(java.util.Base64.getUrlDecoder().decode(boundedHeader), Charsets.UTF_8)
+        assertTrue(boundedDecoded.startsWith("[") && boundedDecoded.endsWith("]"))
+        assertTrue(boundedDecoded.contains("用語1"))
+    }
 }

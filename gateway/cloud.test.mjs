@@ -964,3 +964,62 @@ test('serviceToken cache reuses token within safety margin, refreshes after expi
   assert.equal(calls,5);
 });
 
+test('personal: X-Jarvis-Vocabulary relays user dictionary terms with fixed trigger, validates strictly, and never logs terms',
+  {timeout:30000},async t=>{
+    const {parseVocabularyHeader}=await import('./cloud/speech.mjs');
+    const {mergeVocabulary}=await import('./cloud/vertex-transcribe.mjs');
+    const encode=arr=>Buffer.from(JSON.stringify(arr),'utf8').toString('base64url');
+    assert.deepEqual(parseVocabularyHeader(undefined),[]);
+    assert.deepEqual(parseVocabularyHeader([encode(['Vite','TypeScript','Vite'])]),['Vite','TypeScript']);
+    assert.equal(parseVocabularyHeader([encode(['a']),encode(['b'])]),null); // duplicate header
+    assert.equal(parseVocabularyHeader(['not-base64!!!']),null);
+    assert.equal(parseVocabularyHeader([encode({a:1})]),null);
+    assert.equal(parseVocabularyHeader([encode([''])]),null);
+    assert.equal(parseVocabularyHeader([encode(['bad\nline'])]),null);
+    assert.equal(parseVocabularyHeader([encode(['x'.repeat(61)])]),null);
+    assert.equal(parseVocabularyHeader([encode(Array.from({length:51},(_,i)=>`t${i}`))]),null);
+    assert.equal(parseVocabularyHeader(['A'.repeat(4097)]),null);
+    assert.deepEqual(
+      mergeVocabulary(['ジャービス','Vite','TypeScript','Vite']),
+      ['ジャービス','Vite','TypeScript'],
+    );
+    assert.equal(mergeVocabulary(Array.from({length:60},(_,i)=>`term-${i}`)).length,50);
+    assert.equal(mergeVocabulary(Array.from({length:60},(_,i)=>`term-${i}`))[0],'ジャービス');
+
+    const {now,cli,api,launch,send,state,f}=await voiceFixture(t,true);
+    const a=await launch(),d=pairClient(now);
+    assert.equal(await cli('approve','aura',d.ticket),0);
+    // Pairing must reject X-Jarvis-Vocabulary.
+    assert.equal(await send(a,d.secret,{
+      ...d.request,
+      headers:{...d.request.headers,'X-Jarvis-Vocabulary':encode(['Vite'])},
+    }),400);
+    assert.equal(await send(a,d.secret,d.request),204);
+
+    // Malformed / oversized / duplicate headers return 400 without consuming quota.
+    for (const bad of ['!!!',encode('not-array'),encode(['bad\tterm']),'A'.repeat(4097),encode(['x'.repeat(61)])]) {
+      assert.equal(await send(a,d.token,{headers:{'X-Jarvis-Vocabulary':bad}}),400);
+    }
+    assert.equal(await send(a,d.token,{headers:{'X-Jarvis-Vocabulary':[encode(['Vite']),encode(['Vue'])]}}),400);
+    assert.equal(api.calls.length,0);
+    assert.equal(state().used,0);
+
+    // No header keeps default ['ジャービス'] (backward compatible with older APKs).
+    assert.equal(await send(a,d.token),200);
+    assert.deepEqual(api.calls[0].body.generationConfig.audioTranscriptionConfig.customVocabulary,['ジャービス']);
+
+    // Valid header merges terms after 'ジャービス' and never leaks to logs or Firestore.
+    const secretTerm='PrivateProjectXyz';
+    assert.equal(await send(a,d.token,{
+      headers:{'X-Jarvis-Vocabulary':encode(['Vite',secretTerm,'ジャービス','TypeScript','Vite'])},
+    }),200);
+    assert.deepEqual(
+      api.calls[1].body.generationConfig.audioTranscriptionConfig.customVocabulary,
+      ['ジャービス','Vite',secretTerm,'TypeScript'],
+    );
+    assert.equal(state().used,2);
+    assert.ok(!api.log.includes(secretTerm));
+    assert.ok(!JSON.stringify(f.doc).includes(secretTerm));
+  });
+
+

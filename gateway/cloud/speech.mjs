@@ -39,9 +39,42 @@ export function serveSpeech({key,...options}) {
   }});
 }
 
-async function recognize(wav,provider,signal) {
+const MAX_VOCABULARY_HEADER_BYTES=4096;
+const MAX_VOCABULARY_TERMS=50;
+const MAX_VOCABULARY_TERM_LENGTH=60;
+
+export function parseVocabularyHeader(headerValues) {
+  if (headerValues===undefined) return [];
+  if (!Array.isArray(headerValues) || headerValues.length!==1) return null;
+  const raw=headerValues[0];
+  if (typeof raw!=='string' || raw.length===0 || raw.length>MAX_VOCABULARY_HEADER_BYTES ||
+      !/^[A-Za-z0-9_-]+$/.test(raw)) return null;
+  let parsed;
+  try {
+    const bytes=Buffer.from(raw,'base64url');
+    if (bytes.length===0 || bytes.length>MAX_VOCABULARY_HEADER_BYTES) return null;
+    parsed=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length>MAX_VOCABULARY_TERMS) return null;
+  const terms=[];
+  const seen=new Set();
+  for (const item of parsed) {
+    if (typeof item!=='string') return null;
+    const term=item.trim();
+    if (!term || term.length>MAX_VOCABULARY_TERM_LENGTH ||
+        !term.isWellFormed() || /[\u0000-\u001f\u007f]/u.test(term)) return null;
+    if (seen.has(term)) continue;
+    seen.add(term);
+    terms.push(term);
+  }
+  return terms;
+}
+
+async function recognize(wav,provider,signal,vocabulary) {
   signal.throwIfAborted();
-  const request=provider.request(wav,signal);
+  const request=provider.request(wav,signal,{vocabulary});
   wav.fill(0);
   const response=await fetch(provider.url,request);
   if (response.status!==200) {
@@ -109,6 +142,7 @@ export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,regi
       if (offset!==size) return send(400);
       signal.throwIfAborted();
       if (pairing) {
+        if (req.headersDistinct['x-jarvis-vocabulary']!==undefined) return send(400);
         const device=wav.toString('latin1');
         const until=h['x-jarvis-expires'];
         if (!/^[a-f0-9]{64}$/.test(device) || !/^[0-9]{13}$/.test(until)) return send(400);
@@ -117,7 +151,8 @@ export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,regi
         if (code!==200) return send(code);
         return Date.now()>=Number(until) ? send(410) : send(204,'');
       }
-      if (!validWav(wav)) return send(400);
+      const vocabulary=parseVocabularyHeader(req.headersDistinct['x-jarvis-vocabulary']);
+      if (vocabulary===null || !validWav(wav)) return send(400);
       // Obtain upstream credentials before the atomic revocation & quota reservation.
       signal.throwIfAborted();
       const provider=await prepare(signal);
@@ -127,7 +162,7 @@ export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,regi
       signal.throwIfAborted();
       if (Date.now()>=access.deadline) return send(410);
       upstream=true;
-      const text=await recognize(wav,provider,signal);
+      const text=await recognize(wav,provider,signal,vocabulary);
       upstream=false;
       // Post-recognition check still fails closed on hot revoke, stop/resume, or deadline expiry.
       signal.throwIfAborted();
