@@ -61,7 +61,7 @@ internal class HttpsTranscriber(private val config: GatewayConfig) {
             c.setRequestProperty("Authorization", "Bearer ${config.token}")
             c.setRequestProperty("Content-Type", "audio/wav")
             c.setRequestProperty("X-Jarvis-Mode", config.mode)
-            c.setRequestProperty("Connection", "close")
+            if (!config.platformTls) c.setRequestProperty("Connection", "close")
             c.setFixedLengthStreamingMode(wav.size)
             upload.check()
             check(config.valid())

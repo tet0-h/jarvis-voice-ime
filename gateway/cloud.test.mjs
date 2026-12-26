@@ -930,3 +930,37 @@ test('personal: invalid Google Cloud Gemini responses never return partial comma
     for (const marker of [command,'sensitive provider error','dummy-service',d.token,wav().toString('base64')])
       assert.ok(!api.log.includes(marker) && !JSON.stringify(f.doc).includes(marker));
   });
+
+test('serviceToken cache reuses token within safety margin, refreshes after expiry, and never caches failures',async()=>{
+  const {createServiceTokenCache}=await import('./cloud/speech.mjs');
+  let clock=1_000_000,calls=0,mode='ok';
+  const getToken=createServiceTokenCache({
+    now:()=>clock,
+    fetchImpl:async(url,opts)=>{
+      calls++;
+      assert.equal(opts.redirect,'error');
+      assert.equal(opts.headers['Metadata-Flavor'],'Google');
+      if (mode==='fail') return new Response('denied',{status:500,headers:{'Metadata-Flavor':'Google'}});
+      if (mode==='no-flavor') return Response.json({access_token:'tok-bad',expires_in:3600});
+      if (mode==='empty') return Response.json({access_token:'',expires_in:3600},{headers:{'Metadata-Flavor':'Google'}});
+      return Response.json({access_token:`tok-${calls}`,expires_in:300},{headers:{'Metadata-Flavor':'Google'}});
+    },
+  });
+  mode='fail';
+  await assert.rejects(getToken());
+  mode='no-flavor';
+  await assert.rejects(getToken());
+  mode='empty';
+  await assert.rejects(getToken());
+  assert.equal(calls,3);
+
+  mode='ok';
+  assert.equal(await getToken(),'tok-4');
+  clock+=239_000; // within 300-60=240s cache window
+  assert.equal(await getToken(),'tok-4');
+  assert.equal(calls,4);
+  clock+=1_000; // hits safety margin at 240s
+  assert.equal(await getToken(),'tok-5');
+  assert.equal(calls,5);
+});
+
