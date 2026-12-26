@@ -35,6 +35,11 @@ internal class GatewayConfig private constructor(
         live -> "gemini"
         else -> "mock"
     }
+    val editEndpoint: String? get() =
+        if (route == GatewayRoute.PERSONAL && endpoint.endsWith("/v1/personal/voice")) {
+            endpoint.removeSuffix("/voice") + "/edit"
+        } else null
+    val editMode: String? get() = if (route == GatewayRoute.PERSONAL) "personal-edit-vertex-v1" else null
 
     fun personalConsent(): String {
         require(route == GatewayRoute.PERSONAL)

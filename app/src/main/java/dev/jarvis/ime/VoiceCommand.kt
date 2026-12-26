@@ -11,10 +11,12 @@ internal sealed interface VoiceCommand {
     data object DiscardConfirm : VoiceCommand
     data object DiscardCancel : VoiceCommand
     data object DismissCandidates : VoiceCommand
+    data object ApplyPendingEdit : VoiceCommand
     data object Unknown : VoiceCommand
     data class SelectCandidate(val number: Int) : VoiceCommand
     data class Replace(val from: String, val to: String) : VoiceCommand
     data class Delete(val target: String) : VoiceCommand
+    data class AiEdit(val instruction: String) : VoiceCommand
     data class Text(val value: String) : VoiceCommand
 }
 
@@ -26,6 +28,13 @@ internal object VoiceCommandParser {
     private val candidate = Regex("^候補(?:の)?[\\s　]*([0-9０-９一二三四五六七八九])(?:番)?(?:にして|を選んで|を選択|で)?$")
     private val replace = Regex("^(.{1,80})を(.{1,80})に(?:変更(?:して)?|置き換えて)$")
     private val delete = Regex("^(.{1,80})を(?:消して|削除(?:して)?)$")
+    private val aiEditFreeform = Regex("^(?:AI(?:で)?|スマート)?(?:編集|修正|整形|書き換え)(?:して)?[\\s　]*[:：][\\s　]*(.{1,160})$")
+    private val aiEditPresets = setOf(
+        "技術用語を英語表記にして", "技術用語を英語にして", "英語表記にして", "カタカナを英語にして",
+        "もう少し簡潔にして", "簡潔にして", "短くして",
+        "丁寧にして", "敬語にして", "ビジネス調にして",
+        "誤字を直して", "誤字脱字を直して", "句読点を整えて", "文章を整えて",
+    )
 
     fun parse(value: String, awaiting: Boolean = false): VoiceCommand {
         val text = value.trim()
@@ -63,12 +72,22 @@ internal object VoiceCommandParser {
             "破棄して", "キャンセルして" -> return VoiceCommand.DiscardConfirm
             "取り消し", "取り消して", "やめて" -> return VoiceCommand.DiscardCancel
             "そのまま", "候補を閉じて", "候補を閉じる", "候補を消して" -> return VoiceCommand.DismissCandidates
+            "適用", "適用して", "編集を適用", "編集を適用して", "変更を適用", "変更を適用して" ->
+                return VoiceCommand.ApplyPendingEdit
         }
         candidate.matchEntire(text)?.let { match ->
             val number = parseCandidateDigit(match.groupValues[1][0])
             return if (number != null) VoiceCommand.SelectCandidate(number) else VoiceCommand.Unknown
         }
         if (!allowEditing) return VoiceCommand.Unknown
+        if (text in aiEditPresets) return VoiceCommand.AiEdit(text)
+        aiEditFreeform.matchEntire(text)?.let { match ->
+            val instruction = match.groupValues[1].trim()
+            if (instruction.isEmpty() || instruction.endsWith('?') || instruction.endsWith('？')) {
+                return VoiceCommand.Unknown
+            }
+            return VoiceCommand.AiEdit(instruction)
+        }
         replace.matchEntire(text)?.let { match ->
             // Several particles or sentence boundaries make the intended edit ambiguous.
             val (from, to) = match.destructured

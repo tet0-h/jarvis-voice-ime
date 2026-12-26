@@ -28,4 +28,12 @@
 - 中継は枠消費トランザクションの前にヘッダを厳格検証し、不正・重複・超過ヘッダは枠を消費せず `400` で拒否する。妥当な語彙は先頭に固定の `'ジャービス'` を残したまま重複除去・最大 50 語にまとめて Gemini 3.5 Transcribe の `customVocabulary` へ渡す。
 - ヘッダ省略時（旧 APK 等）は従来どおり `['ジャービス']` のみで動作する。語彙は中継のログや Firestore には一切保存・記録しない。
 
+## 軽量 LLM 構造化編集パッチ（オプトイン・ローカル検証済み・デプロイ前）
+
+- 環境変数 `JARVIS_ENABLE_PERSONAL_EDIT=vertex-gemini-3.5-flash-lite-global` を設定した場合のみ、`POST /v1/personal/edit`（`X-Jarvis-Mode: personal-edit-vertex-v1`）が有効になる。未設定時は `404` を返し、音声認識機能には影響しない。
+- [Gemini 3.5 Flash-Lite](https://docs.cloud.google.com/gemini/platform/models/gemini/3-5-flash-lite) の global エンドポイントへ下書き本文・編集指示・任意の辞書表記リストのみを送り、構造化 JSON パッチ（`proposal` / `clarify` / `no_change`）を受け取る。既存の端末認証・失効・停止・日次 60 回上限（文字起こしと合算）をそのまま共有する。
+- サーバー側と Android 側の両方でパッチの範囲・原文一致・非重複・UTF-16 サロゲート境界・4000 文字上限を検証し、端末では適用前プレビューを表示してから「ジャービス、適用して」または `適用して` ボタンで下書きへ反映する（Undo 可・`commitText` は自動実行しない）。
+- 別途 Google Cloud の利用料が発生するため、Cloud Run での環境変数設定は費用と試験範囲を承認してから行う。
+
+
 

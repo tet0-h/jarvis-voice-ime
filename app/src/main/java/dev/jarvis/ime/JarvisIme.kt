@@ -194,6 +194,9 @@ class JarvisIme : InputMethodService() {
     private var testToolsExpanded = false
     private var endpointDetails = ""
     private var finishingVoice = false
+    private var editingAi = false
+    private var pendingEdit: PendingEdit? = null
+    private val busyNetwork get() = finishingVoice || editingAi
     private var confirmDrop = false
     private data class SelectionApproval(val start: Int, val end: Int, val revision: Long)
     private var replaceApproval: SelectionApproval? = null
@@ -206,6 +209,8 @@ class JarvisIme : InputMethodService() {
         val voice: Button, val demo: Button, val pause: Button,
         val undo: Button, val discard: Button, val commit: Button, val send: Button, val guided: Button, val wifi: Button, val host: Button, val cloudVoice: Button, val personal: Button,
         val finishSegment: Button,
+        val editPanel: LinearLayout, val editHeader: TextView, val editPreview: TextView,
+        val editApply: Button, val editDismiss: Button,
         val candidatePanel: LinearLayout, val candidateHeader: TextView,
         val candidateOptions: List<Button>, val candidateDismiss: Button,
         val testToggle: Button, val testPanel: LinearLayout,
@@ -275,6 +280,27 @@ class JarvisIme : InputMethodService() {
         val personalButton = btn("音声入力を開始") { startGuided(GatewayRoute.PERSONAL) }
         val finishSegment = btn("今すぐ区切る") { finishSegmentNow() }
         val cloudButton = btn("クラウド Gemini（有料試験）") { startGuided(GatewayRoute.CLOUD_VOICE) }
+        val editHeader = TextView(this).apply {
+            textSize = 14f
+            setTextColor(Color.rgb(142, 240, 246))
+            isSaveEnabled = false
+        }
+        val editPreview = TextView(this).apply {
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            isSaveEnabled = false
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        val editApply = btn("適用して") { applyPendingEditAction() }
+        val editDismiss = btn("取り消し") { dismissPendingEditAction() }
+        val editPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setBackgroundColor(Color.rgb(18, 44, 56))
+            addView(editHeader)
+            addView(editPreview)
+            rowIn(this, editApply, editDismiss)
+        }
         val candidateHeader = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.rgb(142, 240, 246))
@@ -293,7 +319,7 @@ class JarvisIme : InputMethodService() {
         }
         val testPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val testToggle = btn("試験ツールを開く") {
-            if (canUse && draft.activeToken == null && !diagnosticOpen) {
+            if (canUse && draft.activeToken == null && !diagnosticOpen && !editingAi) {
                 testToolsExpanded = !testToolsExpanded
                 endpointDetails = ""
                 val awaiting = consent.pending(now())
@@ -308,6 +334,10 @@ class JarvisIme : InputMethodService() {
         panel.addView(feedbackText)
         panel.addView(previewLabel)
         preview?.let { panel.addView(it, LinearLayout.LayoutParams(-1, it.previewHeight)) }
+        panel.addView(editPanel, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(4)
+            bottomMargin = dp(4)
+        })
         panel.addView(candidatePanel, LinearLayout.LayoutParams(-1, -2).apply {
             topMargin = dp(4)
             bottomMargin = dp(4)
@@ -377,6 +407,7 @@ class JarvisIme : InputMethodService() {
         present = Widgets(
             voice, demo, pause, undo, discard, commit, send, guidedButton, wifiButton, hostButton,
             cloudButton, personalButton, finishSegment,
+            editPanel, editHeader, editPreview, editApply, editDismiss,
             candidatePanel, candidateHeader, candidateOptions, candidateDismiss,
             testToggle, testPanel, connectionToggle, connectionDetails
         )
@@ -459,6 +490,7 @@ class JarvisIme : InputMethodService() {
         safe = false
         confirmDrop = false
         replaceApproval = null
+        pendingEdit = null
         dismissedCandidates.clear()
         activeCandidates = null
         stopCapture()
@@ -472,22 +504,65 @@ class JarvisIme : InputMethodService() {
     }
 
     private fun addDemo() {
-        if (!canUse) return
+        if (!canUse || busyNetwork) return
         clearConsent()
         clearCommandWait()
         confirmDrop = false
+        pendingEdit = null
         val token = draft.start() ?: return
         val phrases = listOf("こんにちは。", "JARVISの音声入力テストです。", "VueとTypeScriptを使っています。")
         draft.finish(token, phrases[fakeIndex++ % phrases.size])
         render("デモ文を追加（マイクは使いません）")
     }
+    private fun applyPendingEditAction(fromVoice: Boolean = false): Boolean {
+        if (!canUse || diagnosticOpen || (!fromVoice && busyNetwork)) return false
+        val pending = pendingEdit?.takeIf { it.revision == draft.revision }
+        if (pending == null) {
+            pendingEdit = null
+            render("適用できるAI編集案がありません")
+            return false
+        }
+        if (!fromVoice && draft.activeToken != null) stopCapture()
+        clearCommandWait()
+        confirmDrop = false
+        replaceApproval = null
+        pendingEdit = null
+        return when (draft.applyPendingEdit(pending)) {
+            VoiceResult.EDIT_APPLIED -> {
+                pruneDismissedCandidates()
+                render("AI編集案を下書きに適用しました（未確定）")
+                true
+            }
+            VoiceResult.TOO_LONG -> {
+                playCue(SoundCue.ERROR)
+                render("文字数の上限を超えるため変更していません。下書きは保持しました")
+                false
+            }
+            else -> {
+                render("下書きが変わったためAI編集案を破棄しました")
+                false
+            }
+        }
+    }
+    private fun dismissPendingEditAction(fromVoice: Boolean = false): Boolean {
+        if (!canUse || diagnosticOpen || (!fromVoice && busyNetwork)) return false
+        if (pendingEdit == null) return false
+        if (!fromVoice && draft.activeToken != null) stopCapture()
+        clearCommandWait()
+        confirmDrop = false
+        replaceApproval = null
+        pendingEdit = null
+        render("AI編集案を取り消しました（下書きは変更していません）")
+        return true
+    }
     private fun applyCandidateButton(number: Int) {
-        if (!canUse || diagnosticOpen || finishingVoice) return
+        if (!canUse || diagnosticOpen || busyNetwork) return
         val group = activeCandidates ?: return
         if (draft.activeToken != null) stopCapture()
         clearCommandWait()
         confirmDrop = false
         replaceApproval = null
+        pendingEdit = null
         when (draft.applyCandidate(group, number)) {
             VoiceResult.CANDIDATE_APPLIED -> render("候補を適用しました")
             VoiceResult.TOO_LONG -> {
@@ -498,7 +573,7 @@ class JarvisIme : InputMethodService() {
         }
     }
     private fun dismissCandidatesButton() {
-        if (!canUse || diagnosticOpen || finishingVoice) return
+        if (!canUse || diagnosticOpen || busyNetwork) return
         val group = activeCandidates ?: return
         if (draft.activeToken != null) stopCapture()
         clearCommandWait()
@@ -508,22 +583,24 @@ class JarvisIme : InputMethodService() {
         render("候補を閉じました")
     }
     private fun undoDraft() {
-        if (!canUse || diagnosticOpen || finishingVoice || !draft.canUndo) return
+        if (!canUse || diagnosticOpen || busyNetwork || !draft.canUndo) return
         if (draft.activeToken != null) stopCapture()
         clearCommandWait()
         confirmDrop = false
         replaceApproval = null
+        pendingEdit = null
         if (draft.undoLast()) {
             pruneDismissedCandidates()
             render("直前の変更を取り消しました")
         }
     }
     private fun discardDraft() {
-        if (!canUse || diagnosticOpen || finishingVoice || draft.text.isEmpty()) return
+        if (!canUse || diagnosticOpen || busyNetwork || draft.text.isEmpty()) return
         val stopped = draft.activeToken != null
         if (stopped) stopCapture()
         clearCommandWait()
         replaceApproval = null
+        pendingEdit = null
         if (confirmDrop) {
             confirmDrop = false
             dismissedCandidates.clear()
@@ -535,11 +612,12 @@ class JarvisIme : InputMethodService() {
         }
     }
     private fun commitDraft(fromVoice: Boolean = false) {
-        if (!canUse || diagnosticOpen || (!fromVoice && finishingVoice)) return
+        if (!canUse || diagnosticOpen || (!fromVoice && busyNetwork)) return
         if (!fromVoice && draft.activeToken != null) stopCapture()
         if (draft.activeToken != null) return
         clearCommandWait()
         confirmDrop = false
+        pendingEdit = null
         if (draft.text.isEmpty()) {
             replaceApproval = null
             render("確定する下書きがありません")
@@ -589,7 +667,7 @@ class JarvisIme : InputMethodService() {
             render("音声セッションを停止しました（下書きは保持）")
             return
         }
-        if (!canUse || draft.activeToken != null) return
+        if (!canUse || draft.activeToken != null || editingAi) return
         if (!microphoneAllowed()) {
             clearConsent()
             playCue(SoundCue.ERROR)
@@ -638,7 +716,7 @@ class JarvisIme : InputMethodService() {
         diagnostics: DiagnosticMode? = null,
         leadCue: SoundCue = SoundCue.READY,
     ) {
-        if (!canUse || draft.activeToken != null || diagnosticOpen != (diagnostics != null)) return
+        if (!canUse || draft.activeToken != null || editingAi || diagnosticOpen != (diagnostics != null)) return
         if (diagnostics != null) {
             releasePlayback()
             diagnosticClips.remove(diagnostics)?.samples?.fill(0)
@@ -946,13 +1024,21 @@ class JarvisIme : InputMethodService() {
                             else "下書きの上限に達しました")
                         if (added) VoiceResult.APPENDED else VoiceResult.NO_TEXT
                     }
+                    cursorAtRecording = null
+                    if (speechResult == VoiceResult.AI_EDIT_REQUEST) {
+                        val instruction = draft.pendingAiInstruction
+                        if (config.route == GatewayRoute.PERSONAL && !instruction.isNullOrBlank()) {
+                            requestAiEdit(config, instruction, resumeSession = session)
+                            return@post
+                        }
+                        render("AI編集は個人用中継（Cloud Run）でのみ利用できます。下書きは保持しました")
+                    }
                     val speechError = (speechResult == VoiceResult.CONFIRM && guided === session) ||
                         speechResult in setOf(
                             VoiceResult.NO_TEXT, VoiceResult.UNKNOWN, VoiceResult.NO_UNDO,
                             VoiceResult.NOT_FOUND, VoiceResult.AMBIGUOUS, VoiceResult.TOO_LONG,
-                            VoiceResult.INVALID_CANDIDATE,
+                            VoiceResult.INVALID_CANDIDATE, VoiceResult.AI_EDIT_REQUEST,
                         )
-                    cursorAtRecording = null
                     if (session != null && guided === session) {
                         val outcome = message
                         if (session.canSend(now())) {
@@ -977,6 +1063,100 @@ class JarvisIme : InputMethodService() {
         }
     }
 
+    private fun requestAiEdit(config: GatewayConfig, instruction: String, resumeSession: GuidedSession?) {
+        if (!canUse || !current(config) || draft.text.isBlank() || draft.activeToken != null || editingAi) {
+            render("AI編集を開始できませんでした（下書きは保持）")
+            return
+        }
+        val targetDraft = draft.text
+        val targetRevision = draft.revision
+        val vocabulary = UserDictionaryCodec.vocabularyTerms(cachedDictionary)
+        val deadline = now() + 22_000
+        val sending = GatewayUpload {
+            val tick = now()
+            tick < deadline && resumeSession?.expired(tick) != true
+        }
+        upload = sending
+        editingAi = true
+        pendingEdit = null
+        handler.removeCallbacks(captureTimeout)
+        handler.postDelayed(captureTimeout, 22_000)
+        render("AI編集案を作成中...")
+        worker.execute {
+            val response = try {
+                sending.check()
+                check(current(config))
+                Result.success(HttpsEditor(config).propose(targetDraft, instruction, vocabulary, sending))
+            } catch (error: Exception) {
+                Result.failure(error)
+            }
+            handler.post {
+                if (upload !== sending) return@post
+                upload = null
+                editingAi = false
+                handler.removeCallbacks(captureTimeout)
+                if (!canUse || !current(config) || now() >= deadline || draft.revision != targetRevision ||
+                    (resumeSession != null && (guided !== resumeSession || resumeSession.expired(now())))) {
+                    if (guided != null) stopCapture()
+                    render("AI編集を中止しました（下書きは保持）")
+                    return@post
+                }
+                val proposal = response.getOrNull()
+                var editError = false
+                if (proposal == null) {
+                    editError = true
+                    val errorCode = response.exceptionOrNull()?.message
+                        ?.takeIf { it.matches(Regex("Gateway HTTP [0-9]{3}")) }
+                    if (errorCode in setOf("Gateway HTTP 401", "Gateway HTTP 410", "Gateway HTTP 429")) {
+                        stopCapture()
+                        playCue(SoundCue.ERROR)
+                        val reason = when (errorCode) {
+                            "Gateway HTTP 401" -> "端末登録が無効です"
+                            "Gateway HTTP 410" -> "中継停止中または利用期限切れです"
+                            else -> "日次上限または処理中です"
+                        }
+                        render("$reason。下書きを保持し、セッションを停止しました")
+                        return@post
+                    }
+                    render(if (errorCode == "Gateway HTTP 404") {
+                        "AI編集は中継側で未有効です。下書きは保持しました"
+                    } else "AI編集案の作成に失敗しました。下書きは保持しました")
+                } else {
+                    when (proposal.status) {
+                        EditStatus.PROPOSAL -> {
+                            val built = EditProposalCodec.buildPending(draft.text, draft.revision, proposal)
+                            if (built != null) {
+                                pendingEdit = built
+                                render("AI編集案を作成しました。「ジャービス、適用して」またはボタンで反映できます")
+                            } else {
+                                editError = true
+                                render("AI編集案を検証できませんでした。下書きは保持しました")
+                            }
+                        }
+                        EditStatus.CLARIFY -> render("確認：${proposal.message}（下書きは変更していません）")
+                        EditStatus.NO_CHANGE -> render("変更不要：${proposal.message}")
+                    }
+                }
+                if (resumeSession != null && guided === resumeSession) {
+                    val outcome = message
+                    if (resumeSession.canSend(now())) {
+                        guidedFeedback = outcome
+                        startVoice(
+                            inSession = true,
+                            leadCue = if (editError) SoundCue.ERROR else SoundCue.READY,
+                        )
+                    } else {
+                        stopCapture()
+                        if (editError) playCue(SoundCue.ERROR)
+                        render("$outcome。音声セッション終了：上限に達しました")
+                    }
+                } else if (editError) {
+                    playCue(SoundCue.ERROR)
+                }
+            }
+        }
+    }
+
     private fun handleSpeechFinal(token: Long, text: String): VoiceResult {
         val candidates = activeCandidates
         val result = draft.finishSpeech(token, text, SystemClock.elapsedRealtime(), candidates)
@@ -988,6 +1168,12 @@ class JarvisIme : InputMethodService() {
                 VoiceResult.DISCARD_CONFIRM, VoiceResult.DISCARD_CANCEL,
             )) {
             confirmDrop = false
+        }
+        if (result !in setOf(
+                VoiceResult.WAITING, VoiceResult.APPLY_PENDING_EDIT,
+                VoiceResult.DISCARD_CANCEL, VoiceResult.PAUSED,
+            )) {
+            pendingEdit = null
         }
         when (result) {
             VoiceResult.CONFIRM -> commitDraft(fromVoice = true)
@@ -1004,6 +1190,11 @@ class JarvisIme : InputMethodService() {
                 render("候補を閉じました")
             }
             VoiceResult.INVALID_CANDIDATE -> render("該当する候補がありません")
+            VoiceResult.AI_EDIT_REQUEST -> Unit
+            VoiceResult.APPLY_PENDING_EDIT -> {
+                if (!applyPendingEditAction(fromVoice = true)) return VoiceResult.NOT_FOUND
+            }
+            VoiceResult.EDIT_APPLIED -> render("AI編集案を下書きに適用しました（未確定）")
             VoiceResult.DISCARD_REQUEST -> {
                 if (draft.text.isEmpty()) {
                     confirmDrop = false
@@ -1028,7 +1219,9 @@ class JarvisIme : InputMethodService() {
                 }
             }
             VoiceResult.DISCARD_CANCEL -> {
-                if (confirmDrop) {
+                if (dismissPendingEditAction(fromVoice = true)) {
+                    // Pending AI edit dismissed without altering draft.
+                } else if (confirmDrop) {
                     confirmDrop = false
                     render("破棄を取り消しました")
                 } else {
@@ -1103,6 +1296,7 @@ class JarvisIme : InputMethodService() {
         pcm?.clear()
         pcm = null
         finishingVoice = false
+        editingAi = false
     }
 
     private fun TextView.showText(value: String) {
@@ -1112,9 +1306,11 @@ class JarvisIme : InputMethodService() {
     private fun render(status: String = message) {
         message = status
         val active = canUse
-        val idle = draft.activeToken == null
+        val idle = draft.activeToken == null && !editingAi
         if (!active || !idle || diagnosticOpen) endpointDetails = ""
-        activeCandidates = if (active && !diagnosticOpen) {
+        if (pendingEdit != null && pendingEdit?.revision != draft.revision) pendingEdit = null
+        val currentEdit = if (active && !diagnosticOpen) pendingEdit else null
+        activeCandidates = if (active && !diagnosticOpen && currentEdit == null) {
             UserDictionaryMatcher.findLatest(
                 draft = draft.text,
                 revision = draft.revision,
@@ -1127,7 +1323,7 @@ class JarvisIme : InputMethodService() {
             recorderOpen = recorder != null,
             waitingForSpeech = gate?.started == false,
             startingSession = guided != null,
-            transcribing = finishingVoice,
+            transcribing = busyNetwork,
         )
         statusBanner?.setBackgroundColor(voiceState.bannerBgColor)
         stateText?.apply {
@@ -1171,7 +1367,7 @@ class JarvisIme : InputMethodService() {
         present?.apply {
             testPanel.visibility = if (active && testToolsExpanded) View.VISIBLE else View.GONE
             testToggle.visibility = if (active) View.VISIBLE else View.GONE
-            testToggle.isEnabled = idle && !finishingVoice && !diagnosticOpen
+            testToggle.isEnabled = idle && !busyNetwork && !diagnosticOpen
             testToggle.text = if (testToolsExpanded) "試験ツールを閉じる" else "試験ツールを開く"
             connectionToggle.isEnabled = active && idle && !diagnosticOpen
             connectionToggle.text = if (endpointDetails.isEmpty()) "接続先URLを表示" else "接続先URLを隠す"
@@ -1182,7 +1378,7 @@ class JarvisIme : InputMethodService() {
             demo.isEnabled = voice.isEnabled && draft.text.length < 4000
             pause.text = if (this@JarvisIme.guided != null) "セッション停止"
                 else if (pendingWav == null) "録音を終了" else "録音を破棄"
-            pause.isEnabled = active && !idle && !diagnosticOpen && (!finishingVoice || this@JarvisIme.guided != null)
+            pause.isEnabled = active && !idle && !diagnosticOpen && (!busyNetwork || this@JarvisIme.guided != null)
             fun sessionButton(button: Button, route: GatewayRoute, label: String, stopLabel: String = "$label を停止") {
                 val running = sessionConfig?.route == route
                 val awaiting = consent.pending(now())
@@ -1207,12 +1403,22 @@ class JarvisIme : InputMethodService() {
                 diagnosticOpen = diagnosticOpen,
                 guidedActive = this@JarvisIme.guided != null,
                 recorderOpen = recorder != null,
-                transcribing = finishingVoice,
+                transcribing = busyNetwork,
                 speechDetected = gate?.started == true,
                 hasSignal = pcm?.hasSignal == true,
             )
+            val editOperable = active && !diagnosticOpen && !busyNetwork && currentEdit != null
+            editPanel.visibility = if (currentEdit != null) View.VISIBLE else View.GONE
+            if (currentEdit != null) {
+                editHeader.showText(
+                    "AI編集案（未適用・${currentEdit.proposal.patches.size}箇所）：${currentEdit.proposal.message}"
+                )
+                editPreview.showText(currentEdit.previewText)
+                editApply.isEnabled = editOperable
+                editDismiss.isEnabled = editOperable
+            }
             val candidates = activeCandidates
-            val candidatesOperable = active && !diagnosticOpen && !finishingVoice && candidates != null
+            val candidatesOperable = active && !diagnosticOpen && !busyNetwork && candidates != null
             candidatePanel.visibility = if (candidates != null) View.VISIBLE else View.GONE
             if (candidates != null) {
                 candidateHeader.showText("候補「${candidates.reading}」：「ジャービス、候補1」またはボタン")
@@ -1224,12 +1430,12 @@ class JarvisIme : InputMethodService() {
                 }
                 candidateDismiss.isEnabled = candidatesOperable
             }
-            send.isEnabled = active && pendingWav != null && !finishingVoice
+            send.isEnabled = active && pendingWav != null && !busyNetwork
             send.text = if (pendingWav != null && pendingConfig?.live == true) "Geminiへ送信" else "Macへ送信"
             val draftButtons = DraftButtonState.from(
                 active = active,
                 diagnosticOpen = diagnosticOpen,
-                transcribing = finishingVoice,
+                transcribing = busyNetwork,
                 hasDraft = draft.text.isNotEmpty(),
                 hasUndo = draft.canUndo,
             )
