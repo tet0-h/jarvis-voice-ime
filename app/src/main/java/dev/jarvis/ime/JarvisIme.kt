@@ -71,15 +71,22 @@ class JarvisIme : InputMethodService() {
         checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     private val worker = Executors.newSingleThreadExecutor()
     private enum class DiagnosticMode(val label: String) { AUTO("自動"), MANUAL("手動") }
-    private data class LocalClip(val rate: Int, val samples: ShortArray, val reason: String) {
+    private data class LocalClip(
+        val rate: Int,
+        val samples: ShortArray,
+        val reason: String,
+        val sourceLabel: String,
+        val noiseFloorRms: Int?,
+    ) {
         val durationMs get() = samples.size * 1000L / rate
     }
     private var diagnosticMode: DiagnosticMode? = null
+    private var diagnosticSource: MicSource = MicSource.MIC
     private val diagnosticClips = mutableMapOf<DiagnosticMode, LocalClip>()
     private var diagnosticPanel: LinearLayout? = null
     private var diagnosticButtons: DiagnosticButtons? = null
     private data class DiagnosticButtons(
-        val open: Button, val auto: Button, val manual: Button, val stop: Button,
+        val open: Button, val source: Button, val auto: Button, val manual: Button, val stop: Button,
         val playAuto: Button, val playManual: Button, val close: Button
     )
     private var diagnosticOpen = false
@@ -145,11 +152,11 @@ class JarvisIme : InputMethodService() {
             }
             if (result == GateResult.DROP) {
                 buffer.clear()
-                gate = UtteranceGate(source.sampleRate)
+                gate = UtteranceGate(source.sampleRate, UtteranceGate.DEFAULT_CALIBRATION_MS)
             }
             val speechDetected = gate?.started == true
             val prefix = if (speechDetected) "発話を録音中" else "次の発話を待っています"
-            if (testing) render("自動：$prefix（端末内のみ）")
+            if (testing) render("自動［${diagnosticSource.shortLabel}］：$prefix（環境音基準 ${gate?.noiseFloorRms ?: 0}・端末内のみ）")
             else if (personalSession) {
                 // Keep the last result separate from the live microphone state.
                 if (speechDetected != wasStarted) render()
@@ -173,6 +180,7 @@ class JarvisIme : InputMethodService() {
     private var fakeIndex = 0
     private var message = ""
     private val personalSession get() = sessionConfig?.route == GatewayRoute.PERSONAL
+    private var statusBanner: LinearLayout? = null
     private var stateText: TextView? = null
     private var microphoneText: TextView? = null
     private var feedbackText: TextView? = null
@@ -193,6 +201,7 @@ class JarvisIme : InputMethodService() {
     private data class Widgets(
         val voice: Button, val demo: Button, val pause: Button,
         val undo: Button, val discard: Button, val commit: Button, val send: Button, val guided: Button, val wifi: Button, val host: Button, val cloudVoice: Button, val personal: Button,
+        val finishSegment: Button,
         val testToggle: Button, val testPanel: LinearLayout,
         val connectionToggle: Button, val connectionDetails: TextView
     )
@@ -206,14 +215,20 @@ class JarvisIme : InputMethodService() {
         }
         stateText = TextView(this).apply {
             textSize = 22f
-            setTextColor(Color.rgb(142, 240, 246))
+            setTextColor(VoiceUiStatus.OFF.accentColor)
         }
         microphoneText = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.WHITE)
         }
-        panel.addView(stateText)
-        panel.addView(microphoneText)
+        statusBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setBackgroundColor(VoiceUiStatus.OFF.bannerBgColor)
+            addView(stateText)
+            addView(microphoneText)
+        }
+        panel.addView(statusBanner, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
 
         feedbackText = TextView(this).apply {
             textSize = 16f
@@ -252,6 +267,7 @@ class JarvisIme : InputMethodService() {
         val wifiButton = btn("Wi-Fi モック") { startGuided(GatewayRoute.WIFI_MOCK) }
         val hostButton = btn("ホスト試験") { startGuided(GatewayRoute.HOST_TEST) }
         val personalButton = btn("音声入力を開始") { startGuided(GatewayRoute.PERSONAL) }
+        val finishSegment = btn("今すぐ区切る") { finishSegmentNow() }
         val cloudButton = btn("クラウド Gemini（有料試験）") { startGuided(GatewayRoute.CLOUD_VOICE) }
         val testPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val testToggle = btn("試験ツールを開く") {
@@ -266,7 +282,7 @@ class JarvisIme : InputMethodService() {
             }
         }
         // Start/stop stays above the result and draft, whose contents may change size.
-        rowIn(panel, personalButton)
+        rowIn(panel, personalButton, finishSegment)
         panel.addView(feedbackText)
         panel.addView(previewLabel)
         preview?.let { panel.addView(it, LinearLayout.LayoutParams(-1, it.previewHeight)) }
@@ -283,6 +299,7 @@ class JarvisIme : InputMethodService() {
         val diagnosticToggle = btn("録音診断（送信なし）") {
             if (!canUse || draft.activeToken != null) return@btn
             stopCapture()
+            diagnosticSource = uiPreferences.micSource
             diagnosticOpen = true
             renewDiagnosticExpiry()
             render("録音診断：端末内だけで比較。音声はファイルに保存しません")
@@ -310,6 +327,13 @@ class JarvisIme : InputMethodService() {
         val modePanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         diagnosticPanel = modePanel
         testPanel.addView(modePanel)
+        val sourceToggle = btn("マイク入力：MIC") {
+            if (canUse && diagnosticOpen && draft.activeToken == null) {
+                diagnosticSource = diagnosticSource.next()
+                renewDiagnosticExpiry()
+                render("録音診断：${diagnosticSource.label} に切り替えました")
+            }
+        }
         val auto = btn("自動で録る") { startVoice(diagnostics = DiagnosticMode.AUTO) }
         val manual = btn("手動で録る") { startVoice(diagnostics = DiagnosticMode.MANUAL) }
         val stop = btn("録音停止") {
@@ -318,12 +342,15 @@ class JarvisIme : InputMethodService() {
         val playAuto = btn("自動を再生") { playDiagnostic(DiagnosticMode.AUTO) }
         val playManual = btn("手動を再生") { playDiagnostic(DiagnosticMode.MANUAL) }
         val close = btn("消去して閉じる") { stopCapture(); render("診断音声を消去しました") }
+        rowIn(modePanel, sourceToggle)
         rowIn(modePanel, auto, manual, stop)
         rowIn(modePanel, playAuto, playManual, close)
-        diagnosticButtons = DiagnosticButtons(diagnosticToggle, auto, manual, stop, playAuto, playManual, close)
+        diagnosticButtons = DiagnosticButtons(
+            diagnosticToggle, sourceToggle, auto, manual, stop, playAuto, playManual, close
+        )
         present = Widgets(
             voice, demo, pause, undo, discard, commit, send, guidedButton, wifiButton, hostButton,
-            cloudButton, personalButton, testToggle, testPanel, connectionToggle, connectionDetails
+            cloudButton, personalButton, finishSegment, testToggle, testPanel, connectionToggle, connectionDetails
         )
         render()
         return ScrollView(this).apply { addView(panel) }
@@ -591,12 +618,13 @@ class JarvisIme : InputMethodService() {
     @android.annotation.SuppressLint("MissingPermission")
     private fun openRecorder(token: Long, inSession: Boolean, diagnostics: DiagnosticMode?) {
         if (personalSession) render()
+        val micSource = if (diagnostics != null) diagnosticSource else uiPreferences.micSource
         for (rate in intArrayOf(16000, 48000, 44100)) {
             val channel = AudioFormat.CHANNEL_IN_MONO
             val format = AudioFormat.ENCODING_PCM_16BIT
             val min = AudioRecord.getMinBufferSize(rate, channel, format)
             if (min <= 0) continue
-            val source = try { AudioRecord(MediaRecorder.AudioSource.MIC, rate, channel, format, maxOf(min * 2, rate / 2)) }
+            val source = try { AudioRecord(micSource.androidSource, rate, channel, format, maxOf(min * 2, rate / 2)) }
                 catch (_: RuntimeException) { continue }
             val ready = try {
                 if (source.state == AudioRecord.STATE_INITIALIZED) source.startRecording()
@@ -611,11 +639,13 @@ class JarvisIme : InputMethodService() {
             pcm = PcmCapture(rate, 8)
             started = now()
             diagnosticMode = diagnostics
-            gate = if (inSession || diagnostics == DiagnosticMode.AUTO) UtteranceGate(rate) else null
+            gate = if (inSession || diagnostics == DiagnosticMode.AUTO) {
+                UtteranceGate(rate, UtteranceGate.DEFAULT_CALIBRATION_MS)
+            } else null
             guided?.beginListening(started)
             render(when (diagnostics) {
-                DiagnosticMode.AUTO -> "自動：発話を待っています（端末内のみ）"
-                DiagnosticMode.MANUAL -> "手動：録音中（端末内のみ・最大8秒）"
+                DiagnosticMode.AUTO -> "自動［${micSource.shortLabel}］：発話を待っています（端末内のみ）"
+                DiagnosticMode.MANUAL -> "手動［${micSource.shortLabel}］：録音中（端末内のみ・最大8秒）"
                 null -> when {
                     personalSession -> message
                     inSession -> "次の発話を待っています（${destination}へ自動送信）"
@@ -627,7 +657,22 @@ class JarvisIme : InputMethodService() {
         }
         stopCapture()
         playCue(SoundCue.ERROR)
-        render("録音を開始できませんでした")
+        render(if (micSource == MicSource.VOICE_RECOGNITION) {
+            "録音を開始できませんでした（VOICE_RECOGNITION 非対応の可能性があります）"
+        } else "録音を開始できませんでした")
+    }
+
+    private fun finishSegmentNow() {
+        if (!canFinishSegmentNow(
+                active = canUse,
+                diagnosticOpen = diagnosticOpen,
+                guidedActive = guided != null,
+                recorderOpen = recorder != null,
+                transcribing = finishingVoice,
+                speechDetected = gate?.started == true,
+                hasSignal = pcm?.hasSignal == true,
+            )) return
+        finishCapture()
     }
 
     private fun pauseVoice() {
@@ -651,13 +696,20 @@ class JarvisIme : InputMethodService() {
         val mode = diagnosticMode ?: return
         val buffer = pcm ?: return
         val rate = recorder?.sampleRate ?: return
+        val noiseFloor = gate?.noiseFloorRms
+        val sourceLabel = diagnosticSource.shortLabel
         val keep = canUse && microphoneAllowed() && draft.activeToken == captureToken && buffer.hasSignal
         releaseRecorder()
         diagnosticMode = null
         pcm = null
         draft.cancelCapture()
         cursorAtRecording = null
-        if (keep) diagnosticClips.put(mode, LocalClip(rate, buffer.playbackSamples(), reason))?.samples?.fill(0)
+        if (keep) {
+            diagnosticClips.put(
+                mode,
+                LocalClip(rate, buffer.playbackSamples(), reason, sourceLabel, noiseFloor),
+            )?.samples?.fill(0)
+        }
         buffer.clear()
         if (!canUse || !microphoneAllowed()) {
             stopCapture()
@@ -665,8 +717,8 @@ class JarvisIme : InputMethodService() {
             return
         }
         renewDiagnosticExpiry()
-        render(if (keep) "${mode.label}：録音終了（$reason）。再生で確認できます"
-            else "${mode.label}：音声が取れませんでした。もう一度録ってください")
+        render(if (keep) "${mode.label}［$sourceLabel］：録音終了（$reason）。再生で確認できます"
+            else "${mode.label}［$sourceLabel］：音声が取れませんでした。もう一度録ってください")
     }
 
     private fun playDiagnostic(mode: DiagnosticMode) {
@@ -698,7 +750,8 @@ class JarvisIme : InputMethodService() {
             handler.postDelayed(finishPlayback, clip.durationMs + 500)
             val duration = String.format(java.util.Locale.JAPAN, "%.2f", clip.durationMs / 1000.0)
             renewDiagnosticExpiry()
-            render("${mode.label}の録音：${duration}秒（${clip.reason}）")
+            val floorNote = clip.noiseFloorRms?.let { "・環境音基準 $it" }.orEmpty()
+            render("${mode.label}の録音［${clip.sourceLabel}］：${duration}秒（${clip.reason}$floorNote）")
         } catch (_: RuntimeException) {
             releasePlayback()
             render("再生できませんでした")
@@ -986,8 +1039,18 @@ class JarvisIme : InputMethodService() {
             startingSession = guided != null,
             transcribing = finishingVoice,
         )
-        stateText?.showText(voiceState.label)
-        microphoneText?.showText(voiceState.microphone)
+        statusBanner?.setBackgroundColor(voiceState.bannerBgColor)
+        stateText?.apply {
+            setTextColor(voiceState.accentColor)
+            showText(voiceState.label)
+        }
+        val progress = guided?.let { sessionProgressLabel(it.clips, it.maxClips) }
+        val micLabel = listOfNotNull(
+            voiceState.microphone,
+            progress,
+            if (active && !diagnosticOpen && uiPreferences.micSource == MicSource.VOICE_RECOGNITION) "VOICE" else null,
+        ).joinToString(" ・ ")
+        microphoneText?.showText(micLabel)
         feedbackText?.apply {
             // No duplicate idle label; keep consent, errors and test guidance complete.
             val feedback = status.takeIf { active && it != "マイク OFF" }.orEmpty()
@@ -1003,6 +1066,8 @@ class JarvisIme : InputMethodService() {
         diagnosticButtons?.apply {
             open.visibility = if (diagnosticOpen) View.GONE else View.VISIBLE
             open.isEnabled = active && idle
+            source.text = "マイク入力：${diagnosticSource.label}（押して切替）"
+            source.isEnabled = active && idle
             auto.text = if (diagnosticMode == DiagnosticMode.AUTO) {
                 if (gate?.started == true) "自動：録音中" else "自動：発話待ち"
             } else "自動で録る"
@@ -1044,6 +1109,18 @@ class JarvisIme : InputMethodService() {
             sessionButton(host, GatewayRoute.HOST_TEST, "ホスト試験")
             sessionButton(personal, GatewayRoute.PERSONAL, "音声入力を開始", "音声入力を停止")
             sessionButton(cloudVoice, GatewayRoute.CLOUD_VOICE, "クラウド Gemini（有料試験）")
+            finishSegment.visibility = if (active && this@JarvisIme.guided != null && !diagnosticOpen) {
+                View.VISIBLE
+            } else View.GONE
+            finishSegment.isEnabled = canFinishSegmentNow(
+                active = active,
+                diagnosticOpen = diagnosticOpen,
+                guidedActive = this@JarvisIme.guided != null,
+                recorderOpen = recorder != null,
+                transcribing = finishingVoice,
+                speechDetected = gate?.started == true,
+                hasSignal = pcm?.hasSignal == true,
+            )
             send.isEnabled = active && pendingWav != null && !finishingVoice
             send.text = if (pendingWav != null && pendingConfig?.live == true) "Geminiへ送信" else "Macへ送信"
             val draftButtons = DraftButtonState.from(

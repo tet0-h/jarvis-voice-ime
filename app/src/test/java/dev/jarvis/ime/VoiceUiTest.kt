@@ -91,5 +91,53 @@ class VoiceUiTest {
         assertEquals(listOf("明日の予定"), committed)
         assertEquals(false, draft.canUndo)
     }
+
+    @Test fun statusColorsProgressLabelFinishSegmentAndMicSourceBehaveSafely() {
+        val uniqueAccents = VoiceUiStatus.entries.map { it.accentColor }.toSet()
+        val uniqueBanners = VoiceUiStatus.entries.map { it.bannerBgColor }.toSet()
+        assertEquals(VoiceUiStatus.entries.size, uniqueAccents.size)
+        assertEquals(VoiceUiStatus.entries.size, uniqueBanners.size)
+
+        assertEquals("発話 0/8", sessionProgressLabel(0, 8))
+        assertEquals("発話 3/8", sessionProgressLabel(3, 8))
+        assertEquals("発話 8/8", sessionProgressLabel(12, 8))
+        assertEquals(null, sessionProgressLabel(0, 0))
+
+        assertEquals(
+            true,
+            canFinishSegmentNow(
+                active = true, diagnosticOpen = false, guidedActive = true,
+                recorderOpen = true, transcribing = false, speechDetected = true, hasSignal = true,
+            ),
+        )
+        assertEquals(
+            false,
+            canFinishSegmentNow(
+                active = true, diagnosticOpen = false, guidedActive = true,
+                recorderOpen = true, transcribing = false, speechDetected = false, hasSignal = true,
+            ),
+        )
+        assertEquals(
+            false,
+            canFinishSegmentNow(
+                active = true, diagnosticOpen = false, guidedActive = true,
+                recorderOpen = true, transcribing = true, speechDetected = true, hasSignal = true,
+            ),
+        )
+        assertEquals(
+            false,
+            canFinishSegmentNow(
+                active = true, diagnosticOpen = false, guidedActive = false,
+                recorderOpen = true, transcribing = false, speechDetected = true, hasSignal = true,
+            ),
+        )
+
+        assertEquals(MicSource.MIC, MicSource.fromStored(null))
+        assertEquals(MicSource.MIC, MicSource.fromStored("unknown"))
+        assertEquals(MicSource.VOICE_RECOGNITION, MicSource.fromStored("voice-recognition"))
+        assertEquals(MicSource.VOICE_RECOGNITION, MicSource.MIC.next())
+        assertEquals(MicSource.MIC, MicSource.VOICE_RECOGNITION.next())
+    }
 }
+
 

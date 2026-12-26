@@ -27,6 +27,7 @@ class SetupActivity : Activity() {
     private var pending: PersonalEnrollment? = null
     private var refreshPersonalUi: (() -> Unit)? = null
     private var refreshSoundCueUi: (() -> Unit)? = null
+    private var refreshMicSourceUi: (() -> Unit)? = null
     private val importRequest = 41
     private val voiceRequest = 42
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -61,6 +62,7 @@ class SetupActivity : Activity() {
         micStatus = TextView(this)
         panel.addView(micStatus)
         addSoundCueSettings(panel)
+        addMicSourceSettings(panel)
         fun addField(label: String, type: Int) {
             panel.addView(EditText(this).apply {
                 hint = label
@@ -117,6 +119,23 @@ class SetupActivity : Activity() {
             refresh()
         }
         refreshSoundCueUi = ::refresh
+        refresh()
+        panel.addView(status)
+        panel.addView(toggle)
+    }
+    private fun addMicSourceSettings(panel: LinearLayout) {
+        val status = TextView(this).apply { isSaveEnabled = false }
+        val toggle = Button(this).apply { minHeight = dp(72); isAllCaps = false }
+        fun refresh() {
+            val current = uiPreferences.micSource
+            status.text = "マイク入力：${current.label}（水音や換気扇が多い場合は録音診断で比較できます）"
+            toggle.text = "マイク入力を ${current.next().label} に切替"
+        }
+        toggle.setOnClickListener {
+            uiPreferences.micSource = uiPreferences.micSource.next()
+            refresh()
+        }
+        refreshMicSourceUi = ::refresh
         refresh()
         panel.addView(status)
         panel.addView(toggle)
@@ -258,6 +277,7 @@ class SetupActivity : Activity() {
         super.onResume()
         updateMicStatus()
         refreshSoundCueUi?.invoke()
+        refreshMicSourceUi?.invoke()
         refreshPersonalUi?.invoke()
         hostStatus.text = hostSettings.read()?.let { "ホスト試験：設定済み" }
             ?: "ホスト試験：未設定、期限切れ、または無効"
