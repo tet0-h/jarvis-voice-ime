@@ -10,8 +10,8 @@ Android 標準 TLS、承認済みの固定 HTTPS オリジン限定。POST の�
 
 1. D = H(`jarvis-device-v1\nT`)、期限 E は作成から5分後の Unix ミリ秒。管理者が承認する照合コードは E、ピリオド、H(`jarvis-pair-v1\nURL\nE\nP\nD`) の連結。URL は例として `https://voice-test.run.app`。架空データでのハッシュ例は PersonalVoiceTest にある。
 2. `POST /v1/personal/register` は X-Jarvis-Mode が personal-enroll、X-Jarvis-Expires が E、Authorization が Bearer P、本文は text/plain の D。成功時は 204 空応答。証明はその場で消費する。
-3. `POST /v1/personal/voice` は X-Jarvis-Mode が personal-voice、Authorization が Bearer T、本文は audio/wav（PCM16 モノラル、16/44.1/48 kHz、8秒・768044バイト以内）。成功は 200 text/plain UTF-8、最大4000 UTF-16 コード単位。端末で対象欄・処理・セッションが有効な場合だけ下書きまたはローカル音声コマンドとして適用する。
-4. 400 不正本文、401 未承認・失効・再利用、403 HTTPS 不備、404 経路違い、409 モード違い、410 停止・期限、413 サイズ、415 形式、429 処理中・上限、502 認識失敗、503 ストア障害・競合。中継の処理期限は12秒で、切断時は応答なしの場合もある。失敗時はセッションを停止する。
+3. `POST /v1/personal/voice` は X-Jarvis-Mode が personal-voice-vertex-v1（0.9.0 は personal-voice）、Authorization が Bearer T、本文は audio/wav（PCM16 モノラル、16/44.1/48 kHz、8秒・768044バイト以内）。任意ヘッダ `X-Jarvis-Vocabulary` は base64url エンコードの UTF-8 JSON 文字列配列（4096バイト以内・最大50語・各60文字以内・制御文字禁止）で、個人用 Gemini 3.5 Transcribe の `customVocabulary`（先頭 `'ジャービス'` 固定）へ一時的に渡される。ログ・Firestore には保存しない。成功は 200 text/plain UTF-8、最大4000 UTF-16 コード単位。端末で対象欄・処理・セッションが有効な場合だけ下書きまたはローカル音声コマンドとして適用する。
+4. 400 不正本文・不正語彙ヘッダ、401 未承認・失効・再利用、403 HTTPS 不備、404 経路違い、409 モード違い、410 停止・期限、413 サイズ、415 形式、429 処理中・上限、502 認識失敗、503 ストア障害・競合。中継の処理期限は12秒で、切断時は応答なしの場合もある。失敗時はセッションを停止する。
 
 ## Wi-Fi モックを AURA で確認
 

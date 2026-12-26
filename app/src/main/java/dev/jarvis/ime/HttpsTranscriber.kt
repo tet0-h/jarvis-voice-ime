@@ -37,7 +37,7 @@ internal class GatewayUpload(private val withinDeadline: () -> Boolean = { true 
 }
 
 internal class HttpsTranscriber(private val config: GatewayConfig) {
-    fun transcribe(wav: ByteArray, upload: GatewayUpload): String {
+    fun transcribe(wav: ByteArray, upload: GatewayUpload, vocabularyHeader: String? = null): String {
         require(wav.size in 46..(44 + 48000 * 8 * 2))
         upload.check()
         val c = URL(config.endpoint).openConnection(Proxy.NO_PROXY) as HttpsURLConnection
@@ -61,6 +61,9 @@ internal class HttpsTranscriber(private val config: GatewayConfig) {
             c.setRequestProperty("Authorization", "Bearer ${config.token}")
             c.setRequestProperty("Content-Type", "audio/wav")
             c.setRequestProperty("X-Jarvis-Mode", config.mode)
+            if (config.route == GatewayRoute.PERSONAL && !vocabularyHeader.isNullOrEmpty()) {
+                c.setRequestProperty("X-Jarvis-Vocabulary", vocabularyHeader)
+            }
             if (!config.platformTls) c.setRequestProperty("Connection", "close")
             c.setFixedLengthStreamingMode(wav.size)
             upload.check()
