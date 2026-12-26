@@ -102,4 +102,77 @@ class VoiceCommandTest {
         assertFalse(VoiceCursor(4, 5, 1).canConfirm(VoiceCursor(4, 5, 1)))
         assertFalse(VoiceCursor(-1, -1, 1).canConfirm(VoiceCursor(-1, -1, 1)))
     }
+
+    @Test fun extendedLocalCommandsParseStrictlyAndIgnoreUnprefixedImperatives() {
+        assertEquals(VoiceCommand.Pause, parse("ジャービス、一時停止。"))
+        assertEquals(VoiceCommand.Pause, parse("JARVIS一時停止して"))
+        assertEquals(VoiceCommand.Pause, parse("ジャービス、マイク停止"))
+        assertEquals(VoiceCommand.Newline, parse("ジャービス、改行。"))
+        assertEquals(VoiceCommand.Newline, parse("jarvis 改行して"))
+        assertEquals(VoiceCommand.DeleteLastSentence, parse("ジャービス、最後の一文を消して。"))
+        assertEquals(VoiceCommand.DeleteLastSentence, parse("ジャービス最後の一文を削除して"))
+        assertEquals(VoiceCommand.Delete("バイト"), parse("ジャービス、バイトを消して。"))
+        assertEquals(VoiceCommand.Delete("テスト"), parse("JARVIS, テストを削除して"))
+        assertEquals(VoiceCommand.DiscardRequest, parse("ジャービス、キャンセル"))
+        assertEquals(VoiceCommand.DiscardRequest, parse("ジャービス、下書きを破棄。"))
+        assertEquals(VoiceCommand.DiscardConfirm, parse("ジャービス、破棄して。"))
+        assertEquals(VoiceCommand.DiscardCancel, parse("ジャービス、取り消し"))
+
+        // M-05: imperative without wake word must be treated as plain text.
+        assertEquals(VoiceCommand.Text("最後の一文を削除して"), parse("最後の一文を削除して"))
+        assertEquals(VoiceCommand.Text("一時停止して"), parse("一時停止して"))
+        assertEquals(VoiceCommand.Text("ジャービスを消して"), parse("ジャービスを消して"))
+        assertEquals(VoiceCommand.Unknown, parse("ジャービス、一時停止？"))
+        assertEquals(VoiceCommand.Unknown, parse("ジャービス、あれをこれを消して"))
+    }
+
+    @Test fun deletePhraseAndLastSentenceAndNewlineAreUndoableAndSafe() {
+        val draft = DraftSession()
+        assertEquals(VoiceResult.NO_TEXT, say(draft, "ジャービス、改行"))
+        assertEquals(VoiceResult.NOT_FOUND, say(draft, "ジャービス、最後の一文を消して"))
+
+        assertEquals(VoiceResult.APPENDED, say(draft, "今日は晴れです。"))
+        assertEquals(VoiceResult.APPENDED, say(draft, "明日は雨です。"))
+        assertEquals(VoiceResult.DELETED_SENTENCE, say(draft, "ジャービス、最後の一文を消して"))
+        assertEquals("今日は晴れです。", draft.text)
+        assertEquals(VoiceResult.UNDONE, say(draft, "ジャービス、戻して"))
+        assertEquals("今日は晴れです。明日は雨です。", draft.text)
+
+        assertEquals(VoiceResult.NEWLINE, say(draft, "ジャービス、改行"))
+        assertEquals(VoiceResult.APPENDED, say(draft, "二行目"))
+        assertEquals("今日は晴れです。明日は雨です。\n二行目", draft.text)
+        assertEquals(VoiceResult.DELETED_SENTENCE, say(draft, "ジャービス、最後の一文を削除して"))
+        assertEquals("今日は晴れです。明日は雨です。", draft.text)
+
+        assertEquals(VoiceCommand.Unknown, parse("ジャービス、明日は雨です。を消して"))
+        assertEquals(VoiceResult.UNKNOWN, say(draft, "ジャービス、明日は雨です。を消して"))
+        assertEquals(VoiceResult.DELETED, say(draft, "ジャービス、明日はを消して"))
+        assertEquals("今日は晴れです。雨です。", draft.text)
+        assertEquals(VoiceResult.AMBIGUOUS, say(draft, "ジャービス、ですを消して"))
+        assertEquals(VoiceResult.NOT_FOUND, say(draft, "ジャービス、雪を消して"))
+        assertEquals(VoiceResult.PAUSED, say(draft, "ジャービス、一時停止"))
+        assertEquals("今日は晴れです。雨です。", draft.text)
+    }
+
+    @Test fun deleteLastSentenceHandlesTechDotsAndEnglishSentencesAndSingleSentence() {
+        val draft = DraftSession()
+        say(draft, "Node.jsを使います。Viteも使います。")
+        assertEquals(VoiceResult.DELETED_SENTENCE, say(draft, "ジャービス、最後の一文を消して"))
+        assertEquals("Node.jsを使います。", draft.text)
+        assertEquals(VoiceResult.DELETED_SENTENCE, say(draft, "ジャービス、最後の一文を消して"))
+        assertEquals("", draft.text)
+        assertEquals(VoiceResult.UNDONE, say(draft, "ジャービス、元に戻して"))
+        assertEquals("Node.jsを使います。", draft.text)
+
+        val en = DraftSession()
+        say(en, "Hello world. Next sentence.")
+        assertEquals(VoiceResult.DELETED_SENTENCE, say(en, "ジャービス、最後の一文を消して"))
+        assertEquals("Hello world.", en.text)
+
+        val spaced = DraftSession()
+        say(spaced, "Use Vite now")
+        assertEquals(VoiceResult.DELETED, say(spaced, "ジャービス、Viteを消して"))
+        assertEquals("Use now", spaced.text)
+    }
 }
+

@@ -2,7 +2,9 @@ package dev.jarvis.ime
 
 internal enum class VoiceResult {
     STALE, APPENDED, NO_TEXT, WAITING, UNKNOWN, CONFIRM, UNDONE, NO_UNDO,
-    REPLACED, NOT_FOUND, AMBIGUOUS, UNCHANGED, TOO_LONG
+    REPLACED, DELETED, DELETED_SENTENCE, NEWLINE, PAUSED,
+    DISCARD_REQUEST, DISCARD_CONFIRM, DISCARD_CANCEL,
+    NOT_FOUND, AMBIGUOUS, UNCHANGED, TOO_LONG
 }
 
 internal class DraftSession {
@@ -49,9 +51,16 @@ internal class DraftSession {
             }
             VoiceCommand.Confirm -> VoiceResult.CONFIRM
             VoiceCommand.Undo -> if (undoLast()) VoiceResult.UNDONE else VoiceResult.NO_UNDO
+            VoiceCommand.Pause -> VoiceResult.PAUSED
+            VoiceCommand.Newline -> appendNewline()
+            VoiceCommand.DeleteLastSentence -> deleteLastSentence()
+            VoiceCommand.DiscardRequest -> VoiceResult.DISCARD_REQUEST
+            VoiceCommand.DiscardConfirm -> VoiceResult.DISCARD_CONFIRM
+            VoiceCommand.DiscardCancel -> VoiceResult.DISCARD_CANCEL
             VoiceCommand.Unknown -> VoiceResult.UNKNOWN
             is VoiceCommand.Text -> if (append(command.value)) VoiceResult.APPENDED else VoiceResult.NO_TEXT
             is VoiceCommand.Replace -> replaceUnique(command.from, command.to)
+            is VoiceCommand.Delete -> deleteUnique(command.target)
         }
     }
 
@@ -64,10 +73,22 @@ internal class DraftSession {
     }
 
     private fun append(value: String): Boolean {
-        val added = value.trim().take(4000 - text.length).trimEnd { it.isHighSurrogate() }
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return false
+        val sep = if (needsWordSpace(text, trimmed)) " " else ""
+        val budget = 4000 - text.length - sep.length
+        if (budget <= 0) return false
+        val added = trimmed.take(budget).trimEnd { it.isHighSurrogate() }
         if (added.isEmpty()) return false
-        change(text + added)
+        change(text + sep + added)
         return true
+    }
+
+    private fun appendNewline(): VoiceResult {
+        if (text.isEmpty()) return VoiceResult.NO_TEXT
+        if (text.length >= 4000) return VoiceResult.TOO_LONG
+        change(text + "\n")
+        return VoiceResult.NEWLINE
     }
 
     private fun change(value: String) {
@@ -86,6 +107,70 @@ internal class DraftSession {
         change(text.replaceRange(index, index + from.length, to))
         return VoiceResult.REPLACED
     }
+
+    private fun deleteUnique(target: String): VoiceResult {
+        val index = text.indexOf(target)
+        if (index < 0) return VoiceResult.NOT_FOUND
+        if (text.indexOf(target, index + 1) >= 0) return VoiceResult.AMBIGUOUS
+        val before = text.substring(0, index)
+        val after = text.substring(index + target.length)
+        val joined = when {
+            before.endsWith(' ') && after.startsWith(' ') -> before + after.drop(1)
+            before.isEmpty() && after.startsWith(' ') -> after.drop(1)
+            after.isEmpty() && before.endsWith(' ') -> before.dropLast(1)
+            else -> before + after
+        }
+        change(joined)
+        return VoiceResult.DELETED
+    }
+
+    private fun deleteLastSentence(): VoiceResult {
+        if (text.isEmpty()) return VoiceResult.NOT_FOUND
+        var end = text.length
+        while (end > 0 && text[end - 1].isWhitespace()) end--
+        if (end == 0) {
+            change("")
+            return VoiceResult.DELETED_SENTENCE
+        }
+        var bodyEnd = end
+        while (bodyEnd > 0 && isSentenceEndAt(text, bodyEnd - 1)) bodyEnd--
+        var boundary = -1
+        for (i in bodyEnd - 1 downTo 0) {
+            if (text[i] == '\n' || isSentenceEndAt(text, i)) {
+                boundary = i
+                break
+            }
+        }
+        val remaining = when {
+            boundary < 0 -> ""
+            text[boundary] == '\n' -> text.substring(0, boundary)
+            else -> text.substring(0, boundary + 1)
+        }
+        change(remaining)
+        return VoiceResult.DELETED_SENTENCE
+    }
+
+    private fun isAsciiAlnum(c: Char): Boolean =
+        c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9'
+
+    private fun needsWordSpace(previous: String, next: String): Boolean {
+        if (previous.isEmpty() || next.isEmpty()) return false
+        val first = next.first()
+        if (!isAsciiAlnum(first)) return false
+        val last = previous.last()
+        return isAsciiAlnum(last) || last in setOf('.', ',', '!', '?')
+    }
+
+    private fun isSentenceEndAt(value: String, index: Int): Boolean {
+        val c = value[index]
+        if (c in setOf('。', '！', '!', '？', '?')) return true
+        if (c != '.') return false
+        val prev = value.getOrNull(index - 1)
+        val next = value.getOrNull(index + 1)
+        if (prev != null && next != null && isAsciiAlnum(prev) && isAsciiAlnum(next)) return false
+        return next == null || next.isWhitespace()
+    }
+
     fun cancelCapture() {
         activeToken = null
         partial = ""
@@ -110,4 +195,5 @@ internal class DraftSession {
         revision++
     }
 }
+
 

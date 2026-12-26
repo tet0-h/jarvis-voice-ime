@@ -58,4 +58,36 @@ class DraftSessionTest {
         assertEquals(4000, draft.text.length)
         assertNull(draft.start())
     }
+
+    @Test fun insertsSpaceOnlyBetweenAsciiWordsWithoutAffectingJapanese() {
+        val en = DraftSession()
+        assertTrue(en.finish(en.start()!!, "TypeScript"))
+        assertTrue(en.finish(en.start()!!, "Vite"))
+        assertTrue(en.finish(en.start()!!, "3.5"))
+        assertEquals("TypeScript Vite 3.5", en.text)
+
+        val punctuated = DraftSession()
+        assertTrue(punctuated.finish(punctuated.start()!!, "Hello."))
+        assertTrue(punctuated.finish(punctuated.start()!!, "World"))
+        assertEquals("Hello. World", punctuated.text)
+
+        val ja = DraftSession()
+        assertTrue(ja.finish(ja.start()!!, "今日は"))
+        assertTrue(ja.finish(ja.start()!!, "TypeScript"))
+        assertTrue(ja.finish(ja.start()!!, "を使います。"))
+        assertTrue(ja.finish(ja.start()!!, "明日は晴れです。"))
+        assertEquals("今日はTypeScriptを使います。明日は晴れです。", ja.text)
+
+        val newline = DraftSession()
+        assertTrue(newline.finish(newline.start()!!, "XREAL"))
+        assertEquals(VoiceResult.NEWLINE, newline.finishSpeech(newline.start(forVoice = true)!!, "ジャービス、改行", 10))
+        assertTrue(newline.finish(newline.start()!!, "AURA"))
+        assertEquals("XREAL\nAURA", newline.text)
+
+        val nearLimit = DraftSession()
+        assertTrue(nearLimit.finish(nearLimit.start()!!, "a".repeat(3999)))
+        assertFalse(nearLimit.finish(nearLimit.start()!!, "b"))
+        assertEquals(3999, nearLimit.text.length)
+    }
 }
+

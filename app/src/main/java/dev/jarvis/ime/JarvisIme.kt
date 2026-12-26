@@ -529,6 +529,7 @@ class JarvisIme : InputMethodService() {
             return
         }
         clearConsent()
+        confirmDrop = false
         sessionConfig = config
         if (personalSession) message = ""
         guidedFeedback = ""
@@ -550,7 +551,7 @@ class JarvisIme : InputMethodService() {
             renewDiagnosticExpiry()
         }
         clearConsent()
-        confirmDrop = false
+        if (!inSession) confirmDrop = false
         if (!microphoneAllowed()) {
             stopCapture()
             playCue(SoundCue.ERROR)
@@ -857,8 +858,51 @@ class JarvisIme : InputMethodService() {
         if (result == VoiceResult.STALE) return result
         handler.removeCallbacks(commandWaitTimeout)
         replaceApproval = null
+        if (result !in setOf(
+                VoiceResult.WAITING, VoiceResult.DISCARD_REQUEST,
+                VoiceResult.DISCARD_CONFIRM, VoiceResult.DISCARD_CANCEL,
+            )) {
+            confirmDrop = false
+        }
         when (result) {
             VoiceResult.CONFIRM -> commitDraft(fromVoice = true)
+            VoiceResult.PAUSED -> {
+                stopCapture()
+                render("一時停止しました（下書きは保持）")
+            }
+            VoiceResult.NEWLINE -> render("改行しました")
+            VoiceResult.DELETED -> render("語句を削除しました")
+            VoiceResult.DELETED_SENTENCE -> render("最後の一文を削除しました")
+            VoiceResult.DISCARD_REQUEST -> {
+                if (draft.text.isEmpty()) {
+                    confirmDrop = false
+                    render("破棄する下書きがありません")
+                } else {
+                    confirmDrop = true
+                    render("下書きを破棄しますか？「ジャービス、破棄して」またはボタンで確定、「ジャービス、取り消し」で中止")
+                }
+            }
+            VoiceResult.DISCARD_CONFIRM -> {
+                if (confirmDrop && draft.text.isNotEmpty()) {
+                    confirmDrop = false
+                    draft.reset()
+                    render("下書きを破棄しました")
+                } else if (draft.text.isEmpty()) {
+                    confirmDrop = false
+                    render("破棄する下書きがありません")
+                } else {
+                    confirmDrop = true
+                    render("下書きを破棄しますか？「ジャービス、破棄して」またはボタンで確定、「ジャービス、取り消し」で中止")
+                }
+            }
+            VoiceResult.DISCARD_CANCEL -> {
+                if (confirmDrop) {
+                    confirmDrop = false
+                    render("破棄を取り消しました")
+                } else {
+                    render("取り消す操作がありません")
+                }
+            }
             VoiceResult.WAITING -> {
                 handler.postDelayed(commandWaitTimeout, DraftSession.COMMAND_WAIT_MILLIS)
                 render("コマンド待ち（10秒）。普段は「ジャービス、確定」のように続けて話せます")
@@ -869,10 +913,10 @@ class JarvisIme : InputMethodService() {
             VoiceResult.UNDONE -> render("直前の変更を取り消しました")
             VoiceResult.NO_UNDO -> render("取り消す変更がありません")
             VoiceResult.REPLACED -> render("語句を置き換えました")
-            VoiceResult.NOT_FOUND -> render("下書きに置き換え対象が見つかりません")
+            VoiceResult.NOT_FOUND -> render("下書きに対象が見つかりません")
             VoiceResult.AMBIGUOUS -> render("対象が複数あります。前後の語を含めて指定してください")
             VoiceResult.UNCHANGED -> render("同じ語句のため、置き換えていません")
-            VoiceResult.TOO_LONG -> render("置き換えると文字数の上限を超えます。下書きは保持しました")
+            VoiceResult.TOO_LONG -> render("文字数の上限を超えるため変更していません。下書きは保持しました")
             VoiceResult.STALE -> Unit
         }
         return result
