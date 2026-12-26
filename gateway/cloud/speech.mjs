@@ -2,11 +2,32 @@
 import {createServer} from 'node:http';
 import {validWav} from '../wav.mjs';
 
-export async function serviceToken(signal) {
-  const r=await fetch('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
-    {headers:{'Metadata-Flavor':'Google'},redirect:'error',signal});
-  if (!r.ok || r.headers.get('metadata-flavor')!=='Google') throw Error('No service identity');
-  return (await r.json()).access_token;
+const METADATA_TOKEN_URL='http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
+
+export function createServiceTokenCache({fetchImpl=fetch,now=()=>Date.now()}={}) {
+  let cached=null;
+  return async function getServiceToken(signal) {
+    signal?.throwIfAborted();
+    if (cached && now()<cached.expiresAt) return cached.token;
+    const r=await fetchImpl(METADATA_TOKEN_URL,
+      {headers:{'Metadata-Flavor':'Google'},redirect:'error',signal});
+    if (!r.ok || r.headers.get('metadata-flavor')!=='Google') throw Error('No service identity');
+    const body=await r.json();
+    const token=body?.access_token;
+    if (typeof token!=='string' || !/^[!-~]{1,16384}$/.test(token)) throw Error('No service identity');
+    const expiresIn=Number(body?.expires_in);
+    const ttlSec=Number.isFinite(expiresIn) && expiresIn>0
+      ? (expiresIn>60 ? Math.min(expiresIn-60,3000) : Math.max(0,expiresIn-5))
+      : 60;
+    cached=ttlSec>0 ? {token,expiresAt:now()+ttlSec*1000} : null;
+    return token;
+  };
+}
+
+const defaultServiceToken=createServiceTokenCache();
+
+export function serviceToken(signal) {
+  return defaultServiceToken(signal);
 }
 
 // The 0.7 entry point alone loads this adapter. It is absent from the personal image.
@@ -41,10 +62,13 @@ async function recognize(wav,provider,signal) {
 
 export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,register,ready}) {
   let busy=false;
-  const server=createServer({headersTimeout:5000,requestTimeout:10000,keepAliveTimeout:1000},async(req,res)=>{
+  const server=createServer({headersTimeout:5000,requestTimeout:10000,keepAliveTimeout:30000},async(req,res)=>{
     const send=(code,text='rejected')=>{
-      if (!res.destroyed) res.writeHead(code,{'Content-Type':'text/plain; charset=utf-8',
-        'Cache-Control':'no-store',Connection:'close'}).end(text);
+      if (!res.destroyed) {
+        const headers={'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'};
+        if (code>=400) headers.Connection='close';
+        res.writeHead(code,headers).end(text);
+      }
     };
     const h=req.headers;
     const pairing=!!register && req.url==='/v1/personal/register';
@@ -94,26 +118,23 @@ export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,regi
         return Date.now()>=Number(until) ? send(410) : send(204,'');
       }
       if (!validWav(wav)) return send(400);
-      const reserved=await db.transaction(access.reserve,signal);
-      if (reserved!==200) return send(reserved);
-      // A lost commit acknowledgement burns the slot. Never dispatch until confirmed.
-      // The final slot is already ours, so subsequent checks must allow remaining=0.
-      async function stillAllowed() {
-        signal.throwIfAborted();
-        const state=await db.inspect(signal);
-        signal.throwIfAborted();
-        if (Date.now()>=access.deadline) return 410;
-        return access.current(state);
-      }
-      // Obtain upstream credentials before the last revocation check, never after it.
+      // Obtain upstream credentials before the atomic revocation & quota reservation.
       signal.throwIfAborted();
       const provider=await prepare(signal);
-      const allowed=await stillAllowed();
-      if (allowed!==200) return send(allowed);
+      // A lost commit acknowledgement burns the slot. Never dispatch until confirmed.
+      const reserved=await db.transaction(access.reserve,signal);
+      if (reserved!==200) return send(reserved);
+      signal.throwIfAborted();
+      if (Date.now()>=access.deadline) return send(410);
       upstream=true;
       const text=await recognize(wav,provider,signal);
       upstream=false;
-      const after=await stillAllowed();
+      // Post-recognition check still fails closed on hot revoke, stop/resume, or deadline expiry.
+      signal.throwIfAborted();
+      const state=await db.inspect(signal);
+      signal.throwIfAborted();
+      if (Date.now()>=access.deadline) return send(410);
+      const after=access.current(state);
       if (after!==200) return send(after);
       send(200,text);
     } catch {
@@ -131,3 +152,4 @@ export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,regi
   server.listen(port,'0.0.0.0',()=>console.log(ready));
   process.once('SIGTERM',()=>{server.close();server.closeAllConnections();});
 }
+
