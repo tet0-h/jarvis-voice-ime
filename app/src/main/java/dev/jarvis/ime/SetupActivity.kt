@@ -24,10 +24,12 @@ class SetupActivity : Activity() {
     private val voiceSettings by lazy { HostSettings(this, GatewayRoute.CLOUD_VOICE) }
     private val personalSettings by lazy { HostSettings(this, GatewayRoute.PERSONAL) }
     private val uiPreferences by lazy { UiPreferences(this) }
+    private val userDictionary by lazy { UserDictionaryStore(this) }
     private var pending: PersonalEnrollment? = null
     private var refreshPersonalUi: (() -> Unit)? = null
     private var refreshSoundCueUi: (() -> Unit)? = null
     private var refreshMicSourceUi: (() -> Unit)? = null
+    private var refreshDictionaryUi: (() -> Unit)? = null
     private val importRequest = 41
     private val voiceRequest = 42
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -63,6 +65,7 @@ class SetupActivity : Activity() {
         panel.addView(micStatus)
         addSoundCueSettings(panel)
         addMicSourceSettings(panel)
+        addDictionarySettings(panel)
         fun addField(label: String, type: Int) {
             panel.addView(EditText(this).apply {
                 hint = label
@@ -139,6 +142,76 @@ class SetupActivity : Activity() {
         refresh()
         panel.addView(status)
         panel.addView(toggle)
+    }
+    private fun addDictionarySettings(panel: LinearLayout) {
+        val status = TextView(this).apply { isSaveEnabled = false }
+        val readingInput = EditText(this).apply {
+            hint = "読み／誤変換（例: バイト）"
+            inputType = InputType.TYPE_CLASS_TEXT
+            minHeight = dp(52)
+            importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
+            isSaveEnabled = false
+        }
+        val replacementInput = EditText(this).apply {
+            hint = "候補表記（例: Vite）"
+            inputType = InputType.TYPE_CLASS_TEXT
+            minHeight = dp(52)
+            importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
+            isSaveEnabled = false
+        }
+        val addButton = Button(this).apply {
+            text = "ユーザー辞書に追加"
+            minHeight = dp(72)
+            isAllCaps = false
+        }
+        val listPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun refresh(feedback: String? = null) {
+            val entries = userDictionary.entries()
+            status.text = buildString {
+                append("ユーザー辞書（${entries.size}/${DictionaryEntry.MAX_ENTRIES}件）：登録した語が下書きに出ると候補ボタンや「ジャービス、候補1」で置換できます（自動置換しません）")
+                if (!feedback.isNullOrEmpty()) append("\n").append(feedback)
+            }
+            listPanel.removeAllViews()
+            for (entry in entries) {
+                listPanel.addView(Button(this).apply {
+                    text = "${entry.reading} → ${entry.replacement}（押して削除）"
+                    minHeight = dp(72)
+                    isAllCaps = false
+                    setOnClickListener {
+                        AlertDialog.Builder(this@SetupActivity)
+                            .setMessage("「${entry.reading} → ${entry.replacement}」を辞書から削除しますか？")
+                            .setNegativeButton("キャンセル", null)
+                            .setPositiveButton("削除") { _, _ ->
+                                userDictionary.remove(entry)
+                                refresh("削除しました")
+                            }.show()
+                    }
+                })
+            }
+        }
+        addButton.setOnClickListener {
+            val result = userDictionary.add(
+                readingInput.text.toString(),
+                replacementInput.text.toString(),
+            )
+            when (result) {
+                UserDictionaryStore.AddResult.ADDED -> {
+                    readingInput.setText("")
+                    replacementInput.setText("")
+                    refresh("辞書に追加しました")
+                }
+                UserDictionaryStore.AddResult.DUPLICATE -> refresh("同じ候補はすでに登録済みです")
+                UserDictionaryStore.AddResult.FULL -> refresh("上限（${DictionaryEntry.MAX_ENTRIES}件）に達しています")
+                UserDictionaryStore.AddResult.INVALID -> refresh("読みと別の候補表記を入力してください")
+            }
+        }
+        refreshDictionaryUi = { refresh() }
+        refresh()
+        panel.addView(status)
+        panel.addView(readingInput)
+        panel.addView(replacementInput)
+        panel.addView(addButton)
+        panel.addView(listPanel)
     }
     private fun addPersonalSettings(panel: LinearLayout) {
         val status = TextView(this).apply {
@@ -278,6 +351,7 @@ class SetupActivity : Activity() {
         updateMicStatus()
         refreshSoundCueUi?.invoke()
         refreshMicSourceUi?.invoke()
+        refreshDictionaryUi?.invoke()
         refreshPersonalUi?.invoke()
         hostStatus.text = hostSettings.read()?.let { "ホスト試験：設定済み" }
             ?: "ホスト試験：未設定、期限切れ、または無効"
