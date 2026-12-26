@@ -4,6 +4,7 @@ internal enum class VoiceResult {
     STALE, APPENDED, NO_TEXT, WAITING, UNKNOWN, CONFIRM, UNDONE, NO_UNDO,
     REPLACED, DELETED, DELETED_SENTENCE, NEWLINE, PAUSED,
     DISCARD_REQUEST, DISCARD_CONFIRM, DISCARD_CANCEL,
+    CANDIDATE_APPLIED, CANDIDATES_DISMISSED, INVALID_CANDIDATE,
     NOT_FOUND, AMBIGUOUS, UNCHANGED, TOO_LONG
 }
 
@@ -36,7 +37,12 @@ internal class DraftSession {
         return append(value)
     }
 
-    fun finishSpeech(token: Long, value: String, now: Long): VoiceResult {
+    fun finishSpeech(
+        token: Long,
+        value: String,
+        now: Long,
+        activeCandidates: CandidateGroup? = null,
+    ): VoiceResult {
         if (activeToken != token) return VoiceResult.STALE
         cancelCapture()
         val waiting = commandDeadline?.let { now < it } ?: false
@@ -57,11 +63,28 @@ internal class DraftSession {
             VoiceCommand.DiscardRequest -> VoiceResult.DISCARD_REQUEST
             VoiceCommand.DiscardConfirm -> VoiceResult.DISCARD_CONFIRM
             VoiceCommand.DiscardCancel -> VoiceResult.DISCARD_CANCEL
+            VoiceCommand.DismissCandidates ->
+                if (activeCandidates != null && activeCandidates.revision == revision) {
+                    VoiceResult.CANDIDATES_DISMISSED
+                } else VoiceResult.INVALID_CANDIDATE
+            is VoiceCommand.SelectCandidate ->
+                if (activeCandidates == null) VoiceResult.INVALID_CANDIDATE
+                else applyCandidate(activeCandidates, command.number)
             VoiceCommand.Unknown -> VoiceResult.UNKNOWN
             is VoiceCommand.Text -> if (append(command.value)) VoiceResult.APPENDED else VoiceResult.NO_TEXT
             is VoiceCommand.Replace -> replaceUnique(command.from, command.to)
             is VoiceCommand.Delete -> deleteUnique(command.target)
         }
+    }
+
+    fun applyCandidate(group: CandidateGroup, number: Int): VoiceResult {
+        if (activeToken != null || group.revision != revision) return VoiceResult.STALE
+        val replacement = group.options.getOrNull(number - 1) ?: return VoiceResult.INVALID_CANDIDATE
+        if (group.start < 0 || group.end > text.length || group.start >= group.end) return VoiceResult.STALE
+        if (text.substring(group.start, group.end) != group.reading) return VoiceResult.STALE
+        if (text.length - (group.end - group.start) + replacement.length > 4000) return VoiceResult.TOO_LONG
+        change(text.replaceRange(group.start, group.end, replacement))
+        return VoiceResult.CANDIDATE_APPLIED
     }
 
     fun clearCommandWait() { commandDeadline = null }

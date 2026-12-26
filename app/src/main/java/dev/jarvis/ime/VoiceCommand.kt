@@ -10,7 +10,9 @@ internal sealed interface VoiceCommand {
     data object DiscardRequest : VoiceCommand
     data object DiscardConfirm : VoiceCommand
     data object DiscardCancel : VoiceCommand
+    data object DismissCandidates : VoiceCommand
     data object Unknown : VoiceCommand
+    data class SelectCandidate(val number: Int) : VoiceCommand
     data class Replace(val from: String, val to: String) : VoiceCommand
     data class Delete(val target: String) : VoiceCommand
     data class Text(val value: String) : VoiceCommand
@@ -21,6 +23,7 @@ internal object VoiceCommandParser {
     private val separators = setOf('、', ',', '，', '。', '.', '．', ':', '：', '！', '!', '?', '？')
     private val terminators = setOf('。', '.', '．', '！', '!')
     private val escape = Regex("^文字として入力[\\s　]*[:：]")
+    private val candidate = Regex("^候補(?:の)?[\\s　]*([0-9０-９一二三四五六七八九])(?:番)?(?:にして|を選んで|を選択|で)?$")
     private val replace = Regex("^(.{1,80})を(.{1,80})に(?:変更(?:して)?|置き換えて)$")
     private val delete = Regex("^(.{1,80})を(?:消して|削除(?:して)?)$")
 
@@ -59,6 +62,11 @@ internal object VoiceCommandParser {
             "キャンセル", "破棄", "全部消して", "下書きを破棄", "下書きを消して" -> return VoiceCommand.DiscardRequest
             "破棄して", "キャンセルして" -> return VoiceCommand.DiscardConfirm
             "取り消し", "取り消して", "やめて" -> return VoiceCommand.DiscardCancel
+            "そのまま", "候補を閉じて", "候補を閉じる", "候補を消して" -> return VoiceCommand.DismissCandidates
+        }
+        candidate.matchEntire(text)?.let { match ->
+            val number = parseCandidateDigit(match.groupValues[1][0])
+            return if (number != null) VoiceCommand.SelectCandidate(number) else VoiceCommand.Unknown
         }
         if (!allowEditing) return VoiceCommand.Unknown
         replace.matchEntire(text)?.let { match ->
@@ -74,6 +82,21 @@ internal object VoiceCommandParser {
             return VoiceCommand.Delete(target)
         }
         return VoiceCommand.Unknown
+    }
+
+    private fun parseCandidateDigit(ch: Char): Int? = when (ch) {
+        in '1'..'9' -> ch - '0'
+        in '１'..'９' -> ch - '０'
+        '一' -> 1
+        '二' -> 2
+        '三' -> 3
+        '四' -> 4
+        '五' -> 5
+        '六' -> 6
+        '七' -> 7
+        '八' -> 8
+        '九' -> 9
+        else -> null
     }
 
     private fun validEditOperand(value: String): Boolean =
