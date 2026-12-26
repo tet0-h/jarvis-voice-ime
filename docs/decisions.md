@@ -80,3 +80,16 @@ AURAで複数発話モードの成功報告あり。ただし、呼びかけが�
 - 料金確認後の方針に沿い、0.9.0-cloud-speech（versionCode 14）から個人用に限り Chirp 2 の同期認識を使用する。シンガポールで日本語と「ジャービス」の認識ヒントを併用できることを [言語・モデル対応表](https://docs.cloud.google.com/speech-to-text/docs/speech-to-text-supported-languages) で確認。東京の中継と音声認識リージョンを区別して案内する。
 - [地域別エンドポイント](https://docs.cloud.google.com/docs/security/compliance/restrict-endpoint-usage) と [認識 API](https://docs.cloud.google.com/speech-to-text/docs/reference/rest/v2/projects.locations.recognizers/recognize) に従い、実行 ID で認証する。個人用イメージに Gemini の通信モジュールや鍵は含めない。失敗時に送信先を切り替えない。旧0.7と USB は従来の Gemini を維持する。
 - 既存 URL、端末登録、Keystore、Firestore 文書、世代、日次上限と確定ガードを維持する。旧 APK からも同じ形式の送信が可能なため、切替中は利用を停止し、中継と APK の両方を揃えてから再開する。[移行・検証手順](personal.md)を参照。今回の作業範囲はローカル実装と模擬検証のみ。
+
+## フェーズ3H　個人用 Cloud Run 中継の軽量 LLM 構造化編集パッチ（オプトイン）
+
+- ローカルコマンド（置換・削除・Undo・候補選択）で表現しづらい意図ベースの修正（「技術用語を英語表記にして」「もう少し簡潔にして」「編集して：…」）のため、個人用 Cloud Run 中継にオプトインの `POST /v1/personal/edit` を追加する。
+- モデルは Google Cloud の GA モデル `gemini-3.5-flash-lite`（global、デフォルト thinking `MINIMAL`、`responseMimeType: "application/json"` + 厳格な `responseSchema`）を採用する。`gemini-2.5-flash-lite` は 2026 年 10 月 20 日に廃止済みのため使用しない。
+  - 一次資料: [Gemini 3.5 Flash-Lite モデル情報](https://docs.cloud.google.com/gemini/platform/models/gemini/3-5-flash-lite)、[Gemini 3.5 Flash-Lite ガイド](https://docs.cloud.google.com/gemini/platform/models/guides/gemini-3-5-flash-lite)、[Structured Output（生成出力の制御）](https://docs.cloud.google.com/gemini/platform/models/capabilities/control-generated-output)。
+- 安全策:
+  - 中継側で環境変数 `JARVIS_ENABLE_PERSONAL_EDIT=vertex-gemini-3.5-flash-lite-global` を明示設定するまで既定で無効（`404`）とし、想定外の値が設定された場合は起動を拒否する。
+  - 既存の端末認証（Bearer + Keystore）・ホットリボーク・緊急停止・日次上限（1日60回・音声認識と合算）をそのまま共有する。下書きと編集指示と任意の語彙リストのみを送り、他アプリ入力欄の周辺テキストは送らない。
+  - 応答は `{status: "proposal" | "clarify" | "no_change", message, patches}` の構造化パッチのみを許可し、サーバーと Android の両側で範囲・重複・`original` 完全一致・UTF-16 サロゲート境界・4000文字上限を二重検証する。
+  - 端末側では自動適用せず、必ず適用前プレビューを表示し、ユーザーの明示操作（「ジャービス、適用して」または `適用して` ボタン）で下書きへ反映（Undo 可能、未確定）する。
+- 実環境での有効化・デプロイ・課金はユーザー承認後に実施する。今回の範囲はローカル実装と自動テストのみ。
+

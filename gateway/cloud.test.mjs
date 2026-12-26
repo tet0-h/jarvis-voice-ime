@@ -414,15 +414,17 @@ async function voiceFixture(t,personal=false) {
   const api={calls:[],mode:'ok',log:'',unexpected:0};
   const speechPath='/v1/projects/'+project+'/locations/global/publishers/google/models/gemini-3.5-transcribe:generateContent';
   const speechUrl='https://aiplatform.googleapis.com'+speechPath;
+  const editPath='/v1/projects/'+project+'/locations/global/publishers/google/models/gemini-3.5-flash-lite:generateContent';
+  const editUrl='https://aiplatform.googleapis.com'+editPath;
   const fake=createServer(async(req,res)=>{
-    if (personal && (req.method!=='POST' || req.url!==speechPath ||
+    if (personal && (req.method!=='POST' || (req.url!==speechPath && req.url!==editPath) ||
           req.headers.authorization!=='Bearer dummy-service' || req.headers['content-type']!=='application/json')) {
       api.unexpected++;
       return res.writeHead(403).end();
     }
     let body='';
     for await (const part of req) body+=part;
-    api.calls.push({remaining:state().remaining,used:state().used,body:JSON.parse(body)});
+    api.calls.push({path:req.url,remaining:state().remaining,used:state().used,body:JSON.parse(body)});
     if (api.mode==='block') {
       api.arrived();
       await new Promise(resolve=>{api.release=resolve;res.once('close',()=>{api.disconnected?.();resolve();});});
@@ -434,6 +436,11 @@ async function voiceFixture(t,personal=false) {
       if (api.mode==='redirect') return res.writeHead(307,{Location:'/unexpected'}).end();
       if (api.mode==='broken') return res.end('{');
       if (api.mode==='custom') return res.end(JSON.stringify(api.response));
+      if (req.url===editPath) {
+        return res.end(JSON.stringify(api.editResponse ?? {candidates:[{finishReason:'STOP',content:{role:'model',parts:[
+          {text:JSON.stringify({status:'no_change',message:'変更は不要です',patches:[]})},
+        ]}}]}));
+      }
       return res.end(JSON.stringify({candidates:[{finishReason:'STOP',content:{role:'model',parts:[
         {text:'音声を'}, {audioTranscription:{text:'下書きに追加します。'}},
       ]}}]}));
@@ -466,9 +473,9 @@ async function voiceFixture(t,personal=false) {
       if(url.startsWith(fs)&&opts.headers.Authorization==='Bearer '+(process.env.K_SERVICE?'dummy-service':'dummy-admin'))
         return local('http://127.0.0.1:${f.port}/v1/'+url.slice(fs.length),{...opts,headers});
       if(${personal}) {
-        if(url===${JSON.stringify(speechUrl)} && opts.signal instanceof AbortSignal &&
+        if((url===${JSON.stringify(speechUrl)} || url===${JSON.stringify(editUrl)}) && opts.signal instanceof AbortSignal &&
            Object.keys(opts.headers).sort().join(',')==='Authorization,Content-Type')
-          return local('http://127.0.0.1:${port}${speechPath}',opts);
+          return local('http://127.0.0.1:${port}'+new URL(url).pathname,opts);
         return local('http://127.0.0.1:${port}/unexpected');
       }
       if(url==='https://generativelanguage.googleapis.com/v1beta/interactions' &&
@@ -523,9 +530,24 @@ async function voiceFixture(t,personal=false) {
       req.on('error',reject); req.end(body);
     });
   }
+  async function sendEdit(c,token,jsonBody,{headers={},path='/v1/personal/edit',signal}={}) {
+    const {request}=await import('node:http');
+    const body=Buffer.from(typeof jsonBody==='string'?jsonBody:JSON.stringify(jsonBody),'utf8');
+    return new Promise((resolve,reject)=>{
+      const req=request({host:'127.0.0.1',port:c.port,path,method:'POST',signal,headers:{
+        Host:domain,'X-Forwarded-Proto':'https','X-Jarvis-Mode':'personal-edit-vertex-v1','Content-Type':'application/json',
+        'Content-Length':body.length,...(token?{Authorization:'Bearer '+token}:{}),...headers}},res=>{
+        let text='';
+        res.setEncoding('utf8');
+        res.on('data',s=>text+=s);
+        res.on('end',()=>resolve({status:res.statusCode,text}));
+      });
+      req.on('error',reject); req.end(body);
+    });
+  }
   if(personal) {
     assert.equal(await cli('init'),0);
-    return {f,api,cli,launch,send,state,payload,voice,runtime,transport,now:+env.FIXTURE_MS};
+    return {f,api,cli,launch,send,sendEdit,state,payload,voice,runtime,transport,now:+env.FIXTURE_MS};
   }
   assert.equal(await cli('init','https://'+domain),0);
   const token=await issue('aura');
@@ -1021,5 +1043,123 @@ test('personal: X-Jarvis-Vocabulary relays user dictionary terms with fixed trig
     assert.ok(!api.log.includes(secretTerm));
     assert.ok(!JSON.stringify(f.doc).includes(secretTerm));
   });
+
+test('personal: opt-in structured LLM edit validates strictly, shares quota/revocation, and stays disabled by default',
+  {timeout:30000},async t=>{
+    const {validateEditRequest,validateProposalObject}=await import('./cloud/vertex-edit.mjs');
+    const docker=readFileSync(new URL('personal.Dockerfile',import.meta.url),'utf8');
+    const ignore=readFileSync(new URL('personal.Dockerfile.dockerignore',import.meta.url),'utf8');
+    assert.ok(docker.includes('cloud/vertex-edit.mjs'));
+    assert.ok(ignore.includes('!cloud/vertex-edit.mjs'));
+
+    // Unit-level validator edge cases (including UTF-16 surrogate pair boundary).
+    const emojiDraft='😀タイプスクリプトとバイト';
+    assert.equal(validateEditRequest({draft:'',instruction:'直して'}),null);
+    assert.equal(validateEditRequest({draft:'a'.repeat(4001),instruction:'直して'}),null);
+    assert.equal(validateEditRequest({draft:'あ',instruction:'い'.repeat(201)}),null);
+    assert.equal(validateEditRequest({draft:'あ',instruction:'直して',extra:1}),null);
+    assert.equal(validateEditRequest({draft:'あ\u0007',instruction:'直して'}),null);
+    assert.ok(validateEditRequest({draft:'一行目\n二行目',instruction:'直して',vocabulary:['Vite']}));
+    // Surrogate split rejected (index 1 splits 😀).
+    assert.equal(validateProposalObject({
+      status:'proposal',message:'bad',
+      patches:[{start:0,end:1,original:'\ud83d',replacement:'X'}],
+    },emojiDraft),null);
+    // Overlapping patches rejected.
+    assert.equal(validateProposalObject({
+      status:'proposal',message:'overlap',
+      patches:[
+        {start:2,end:6,original:'タイプス',replacement:'Type'},
+        {start:5,end:10,original:'スクリプト',replacement:'Script'},
+      ],
+    },emojiDraft),null);
+    // Original mismatch rejected.
+    assert.equal(validateProposalObject({
+      status:'proposal',message:'mismatch',
+      patches:[{start:2,end:5,original:'ちがう',replacement:'X'}],
+    },emojiDraft),null);
+    // Non-empty patches on clarify rejected.
+    assert.equal(validateProposalObject({
+      status:'clarify',message:'確認',
+      patches:[{start:2,end:10,original:'タイプスクリプト',replacement:'TypeScript'}],
+    },emojiDraft),null);
+
+    const {now,cli,api,launch,send,sendEdit,state,f,voice,runtime,transport}=await voiceFixture(t,true);
+    // Unexpected edit flag must fail startup closed.
+    await assert.rejects(promisify(execFile)(process.execPath,['--import',transport,voice],
+      {env:{...runtime,JARVIS_ENABLE_PERSONAL_EDIT:'unexpected-model'},timeout:3000}),e=>e.code===1);
+
+    const disabled=await launch();
+    const d=pairClient(now);
+    assert.equal(await cli('approve','aura',d.ticket),0);
+    assert.equal(await send(disabled,d.secret,d.request),204);
+    // Disabled by default -> 404, zero quota burned.
+    assert.equal((await sendEdit(disabled,d.token,{draft:'テスト',instruction:'簡潔にして'})).status,404);
+    assert.equal(state().used,0);
+    assert.equal(api.calls.length,0);
+
+    // Enable opt-in structured edit on a new replica.
+    const enabled=await launch({JARVIS_ENABLE_PERSONAL_EDIT:'vertex-gemini-3.5-flash-lite-global'});
+    // Invalid payloads / headers return 400/409/415 before consuming quota.
+    assert.equal((await sendEdit(enabled,d.token,'{not-json')).status,400);
+    assert.equal((await sendEdit(enabled,d.token,{draft:'',instruction:'簡潔にして'})).status,400);
+    assert.equal((await sendEdit(enabled,d.token,{draft:'テスト',instruction:'簡潔にして'},
+      {headers:{'X-Jarvis-Vocabulary':'W10'}})).status,400);
+    assert.equal((await sendEdit(enabled,d.token,{draft:'テスト',instruction:'簡潔にして'},
+      {headers:{'X-Jarvis-Mode':'personal-voice-vertex-v1'}})).status,409);
+    assert.equal((await sendEdit(enabled,d.token,{draft:'テスト',instruction:'簡潔にして'},
+      {headers:{'Content-Type':'text/plain'}})).status,415);
+    assert.equal(state().used,0);
+    assert.equal(api.calls.length,0);
+
+    // Valid proposal returns normalized sorted patches and consumes 1 shared daily slot.
+    const secretDraft='秘密の下書きタイプスクリプトとバイト';
+    const secretInstruction='技術用語を英語表記にして';
+    const wrap=obj=>({candidates:[{finishReason:'STOP',content:{role:'model',parts:[{text:JSON.stringify(obj)}]}}]})
+    api.editResponse=wrap({
+      status:'proposal',
+      message:'技術用語を英語表記に変換しました',
+      patches:[
+        {start:15,end:18,original:'バイト',replacement:'Vite'},
+        {start:6,end:14,original:'タイプスクリプト',replacement:'TypeScript'},
+      ],
+    });
+    const ok=await sendEdit(enabled,d.token,{draft:secretDraft,instruction:secretInstruction,vocabulary:['TypeScript','Vite']});
+    assert.equal(ok.status,200);
+    const parsed=JSON.parse(ok.text);
+    assert.equal(parsed.status,'proposal');
+    assert.equal(parsed.patches.length,2);
+    assert.equal(parsed.patches[0].start,6);
+    assert.equal(parsed.patches[1].start,15);
+    assert.equal(state().used,1);
+    assert.equal(api.calls[0].body.generationConfig.responseMimeType,'application/json');
+    assert.ok(api.calls[0].body.generationConfig.responseSchema);
+
+    // Clarify and no_change both pass through cleanly.
+    api.editResponse=wrap({status:'clarify',message:'どちらを短くしますか？',patches:[]});
+    const clarify=await sendEdit(enabled,d.token,{draft:secretDraft,instruction:'短くして'});
+    assert.equal(clarify.status,200);
+    assert.equal(JSON.parse(clarify.text).status,'clarify');
+    assert.equal(state().used,2);
+
+    // Malformed LLM output fails closed with 502 (after slot reservation).
+    api.editResponse=wrap({
+      status:'proposal',message:'bad',
+      patches:[{start:0,end:3,original:'ちがう',replacement:'X'}],
+    });
+    assert.equal((await sendEdit(enabled,d.token,{draft:secretDraft,instruction:'直して'})).status,502);
+    assert.equal(state().used,3);
+
+    // Revoking device immediately rejects /v1/personal/edit with 401.
+    assert.equal(await cli('revoke','aura'),0);
+    assert.equal((await sendEdit(enabled,d.token,{draft:secretDraft,instruction:'直して'})).status,401);
+
+    // Never leak draft, instruction, or token to logs or Firestore.
+    for (const marker of [secretDraft,secretInstruction,d.token,'TypeScript','Vite']) {
+      assert.ok(!api.log.includes(marker));
+      assert.ok(!JSON.stringify(f.doc).includes(marker));
+    }
+  });
+
 
 

@@ -93,27 +93,57 @@ async function recognize(wav,provider,signal,vocabulary) {
   return text;
 }
 
-export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,register,ready}) {
+async function proposeEdit(payload,provider,signal) {
+  signal.throwIfAborted();
+  const request=provider.request(payload,signal);
+  const response=await fetch(provider.url,request);
+  if (response.status!==200) {
+    await response.body?.cancel();
+    throw Error('Provider rejected request');
+  }
+  const chunks=[];
+  let n=0;
+  for await (const chunk of response.body) {
+    n+=chunk.length;
+    if (n>65536) throw Error('Oversized response');
+    chunks.push(chunk);
+  }
+  const proposal=provider.parse(
+    JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))),
+    payload.draft,
+  );
+  if (!proposal) throw Error('Invalid edit proposal');
+  return proposal;
+}
+
+export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,register,edit,ready}) {
   let busy=false;
   const server=createServer({headersTimeout:5000,requestTimeout:10000,keepAliveTimeout:30000},async(req,res)=>{
-    const send=(code,text='rejected')=>{
+    const send=(code,text='rejected',contentType='text/plain; charset=utf-8')=>{
       if (!res.destroyed) {
-        const headers={'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'};
+        const headers={'Content-Type':contentType,'Cache-Control':'no-store'};
         if (code>=400) headers.Connection='close';
         res.writeHead(code,headers).end(text);
       }
     };
     const h=req.headers;
     const pairing=!!register && req.url==='/v1/personal/register';
-    if (req.method!=='POST' || (!pairing && req.url!==path)) return send(404);
+    const editing=!!edit && req.url===edit.path;
+    if (req.method!=='POST' || (!pairing && !editing && req.url!==path)) return send(404);
     if (h['x-forwarded-proto']!=='https') return send(403);
     if (Date.now()>=cutoff) return send(410);
     if (req.headersDistinct.authorization?.length!==1 || !/^Bearer [a-f0-9]{64}$/.test(h.authorization)) return send(401);
-    if (h['x-jarvis-mode']!==(pairing?'personal-enroll':mode)) return send(409);
-    if (h['content-type']!==(pairing?'text/plain':'audio/wav')) return send(415);
+    const expectedMode=pairing ? 'personal-enroll' : editing ? edit.mode : mode;
+    if (h['x-jarvis-mode']!==expectedMode) return send(409);
+    const expectedType=pairing ? 'text/plain' : editing ? 'application/json' : 'audio/wav';
+    if (h['content-type']!==expectedType) return send(415);
     const size=Number(h['content-length']);
-    if (!Number.isInteger(size) || size<46 || size>768044 || size%2) return send(413);
-    if (pairing && size!==64) return send(413);
+    if (editing) {
+      if (!Number.isInteger(size) || size<2 || size>16384) return send(413);
+    } else {
+      if (!Number.isInteger(size) || size<46 || size>768044 || size%2) return send(413);
+      if (pairing && size!==64) return send(413);
+    }
     if (busy) return send(429);
     busy=true;
     const cancelled=new AbortController();
@@ -122,7 +152,7 @@ export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,regi
     const abort=()=>res.destroy();
     signal.addEventListener('abort',abort,{once:true});
     res.once('close',()=>cancelled.abort());
-    let wav,timer,upstream=false;
+    let bodyBuf,timer,upstream=false;
     try {
       let access;
       if (!pairing) {
@@ -131,19 +161,19 @@ export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,regi
         if (Date.now()>=access.deadline) return send(410);
         timer=setTimeout(()=>cancelled.abort(),access.deadline-Date.now());
       }
-      wav=Buffer.alloc(size);
+      bodyBuf=Buffer.alloc(size);
       let offset=0;
       for await (const part of req) {
         signal.throwIfAborted();
         if (offset+part.length>size) return send(413);
-        offset+=part.copy(wav,offset);
+        offset+=part.copy(bodyBuf,offset);
         part.fill(0);
       }
       if (offset!==size) return send(400);
       signal.throwIfAborted();
       if (pairing) {
         if (req.headersDistinct['x-jarvis-vocabulary']!==undefined) return send(400);
-        const device=wav.toString('latin1');
+        const device=bodyBuf.toString('latin1');
         const until=h['x-jarvis-expires'];
         if (!/^[a-f0-9]{64}$/.test(device) || !/^[0-9]{13}$/.test(until)) return send(400);
         const code=await db.transaction(s=>register(s,h.host,token,device,until),signal);
@@ -151,8 +181,35 @@ export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,regi
         if (code!==200) return send(code);
         return Date.now()>=Number(until) ? send(410) : send(204,'');
       }
+      if (editing) {
+        if (req.headersDistinct['x-jarvis-vocabulary']!==undefined) return send(400);
+        let parsed;
+        try {
+          parsed=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bodyBuf));
+        } catch {
+          return send(400);
+        }
+        const payload=edit.validate(parsed);
+        if (!payload) return send(400);
+        signal.throwIfAborted();
+        const provider=await edit.prepare(signal);
+        const reserved=await db.transaction(access.reserve,signal);
+        if (reserved!==200) return send(reserved);
+        signal.throwIfAborted();
+        if (Date.now()>=access.deadline) return send(410);
+        upstream=true;
+        const proposal=await proposeEdit(payload,provider,signal);
+        upstream=false;
+        signal.throwIfAborted();
+        const state=await db.inspect(signal);
+        signal.throwIfAborted();
+        if (Date.now()>=access.deadline) return send(410);
+        const after=access.current(state);
+        if (after!==200) return send(after);
+        return send(200,JSON.stringify(proposal),'application/json; charset=utf-8');
+      }
       const vocabulary=parseVocabularyHeader(req.headersDistinct['x-jarvis-vocabulary']);
-      if (vocabulary===null || !validWav(wav)) return send(400);
+      if (vocabulary===null || !validWav(bodyBuf)) return send(400);
       // Obtain upstream credentials before the atomic revocation & quota reservation.
       signal.throwIfAborted();
       const provider=await prepare(signal);
@@ -162,7 +219,7 @@ export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,regi
       signal.throwIfAborted();
       if (Date.now()>=access.deadline) return send(410);
       upstream=true;
-      const text=await recognize(wav,provider,signal,vocabulary);
+      const text=await recognize(bodyBuf,provider,signal,vocabulary);
       upstream=false;
       // Post-recognition check still fails closed on hot revoke, stop/resume, or deadline expiry.
       signal.throwIfAborted();
@@ -177,7 +234,7 @@ export function serveRelay({port,db,prepare,path,mode,cutoff=Infinity,admit,regi
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort',abort);
-      wav?.fill(0);
+      bodyBuf?.fill(0);
       busy=false;
     }
   });

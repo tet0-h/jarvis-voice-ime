@@ -5,6 +5,7 @@ internal enum class VoiceResult {
     REPLACED, DELETED, DELETED_SENTENCE, NEWLINE, PAUSED,
     DISCARD_REQUEST, DISCARD_CONFIRM, DISCARD_CANCEL,
     CANDIDATE_APPLIED, CANDIDATES_DISMISSED, INVALID_CANDIDATE,
+    AI_EDIT_REQUEST, APPLY_PENDING_EDIT, EDIT_APPLIED,
     NOT_FOUND, AMBIGUOUS, UNCHANGED, TOO_LONG
 }
 
@@ -20,6 +21,8 @@ internal class DraftSession {
         private set
     var revision = 0L
         private set
+    var pendingAiInstruction: String? = null
+        private set
     val canUndo: Boolean get() = undo.isNotEmpty()
     private var nextToken = 0L
 
@@ -34,6 +37,7 @@ internal class DraftSession {
         if (activeToken != token) return false
         cancelCapture()
         clearCommandWait()
+        pendingAiInstruction = null
         return append(value)
     }
 
@@ -47,6 +51,7 @@ internal class DraftSession {
         cancelCapture()
         val waiting = commandDeadline?.let { now < it } ?: false
         clearCommandWait()
+        pendingAiInstruction = null
         return when (val command = VoiceCommandParser.parse(value, waiting)) {
             VoiceCommand.Await -> {
                 if (waiting) VoiceResult.UNKNOWN
@@ -67,9 +72,17 @@ internal class DraftSession {
                 if (activeCandidates != null && activeCandidates.revision == revision) {
                     VoiceResult.CANDIDATES_DISMISSED
                 } else VoiceResult.INVALID_CANDIDATE
+            VoiceCommand.ApplyPendingEdit -> VoiceResult.APPLY_PENDING_EDIT
             is VoiceCommand.SelectCandidate ->
                 if (activeCandidates == null) VoiceResult.INVALID_CANDIDATE
                 else applyCandidate(activeCandidates, command.number)
+            is VoiceCommand.AiEdit -> {
+                if (text.isBlank()) VoiceResult.NOT_FOUND
+                else {
+                    pendingAiInstruction = command.instruction
+                    VoiceResult.AI_EDIT_REQUEST
+                }
+            }
             VoiceCommand.Unknown -> VoiceResult.UNKNOWN
             is VoiceCommand.Text -> if (append(command.value)) VoiceResult.APPENDED else VoiceResult.NO_TEXT
             is VoiceCommand.Replace -> replaceUnique(command.from, command.to)
@@ -85,6 +98,15 @@ internal class DraftSession {
         if (text.length - (group.end - group.start) + replacement.length > 4000) return VoiceResult.TOO_LONG
         change(text.replaceRange(group.start, group.end, replacement))
         return VoiceResult.CANDIDATE_APPLIED
+    }
+
+    fun applyPendingEdit(pending: PendingEdit): VoiceResult {
+        if (activeToken != null || pending.revision != revision) return VoiceResult.STALE
+        if (pending.proposal.status != EditStatus.PROPOSAL) return VoiceResult.STALE
+        val updated = EditProposalCodec.applyPatches(text, pending.proposal.patches) ?: return VoiceResult.STALE
+        if (updated.length > EditProposalCodec.MAX_DRAFT_LENGTH) return VoiceResult.TOO_LONG
+        change(updated)
+        return VoiceResult.EDIT_APPLIED
     }
 
     fun clearCommandWait() { commandDeadline = null }
@@ -213,6 +235,7 @@ internal class DraftSession {
     fun reset() {
         cancelCapture()
         clearCommandWait()
+        pendingAiInstruction = null
         text = ""
         undo.clear()
         revision++

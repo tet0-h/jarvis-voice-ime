@@ -4,6 +4,7 @@
 !cloud/
 cloud/**
 !cloud/vertex-transcribe.mjs
+!cloud/vertex-edit.mjs
 !cloud/personal.mjs
 !cloud/personal-policy.mjs
 !cloud/speech.mjs
