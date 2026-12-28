@@ -117,6 +117,7 @@ IME の試験ツールにある手動録音から短いダミー発話を送信�
 
 ## ドキュメント
 
+- [AURATHON 開発マイルストーンと実機比較シート](docs/aurathon/)
 - [仕様書](SPEC.md)
 - [開発・試験手順の履歴](docs/development-history.md)
 - [実機検証（フェーズ1）](docs/phase1-validation.md) ／ [音声コマンド（フェーズ2）](docs/phase2-validation.md)
